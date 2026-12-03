@@ -1089,6 +1089,106 @@ def test_episode_boundaries_rejects_v30_meta_without_the_columns():
         episode_boundaries(_Partial())
 
 
+@pytest.mark.parametrize("packed", [False, True])
+def test_tianji_v3_shared_shards_and_action_boundaries(tmp_path, monkeypatch, packed):
+    import pandas as pd
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    from rlinf.data.datasets.openpi import tianji_sft_data_loader as reader
+
+    horizon = 3
+    state_key, action_key = (
+        ("observation.state", "action") if packed else ("state", "actions")
+    )
+    cameras = (
+        (
+            "observation.images.cam_high",
+            "observation.images.cam_left_wrist",
+            "observation.images.cam_right_wrist",
+        )
+        if packed
+        else ("image", "extra_view_image-0", "extra_view_image-1")
+    )
+    info = {
+        "features": {
+            state_key: {"shape": [16]},
+            action_key: {"shape": [48 if packed else 16]},
+        },
+        "data_path": "data/chunk-{chunk_index:03d}/file-{file_index:03d}.parquet",
+        "video_path": "videos/{video_key}/chunk-{chunk_index:03d}/file-{file_index:03d}.mp4",
+        "total_frames": 7,
+    }
+    meta_dir = tmp_path / "meta/episodes/chunk-000"
+    meta_dir.mkdir(parents=True)
+    pd.DataFrame(
+        {"task_index": [1, 0]}, index=pd.Index(["insert", "grasp"], name="task")
+    ).to_parquet(tmp_path / "meta/tasks.parquet")
+    episodes = []
+    for start, stop, file_id in [(0, 3, 0), (3, 5, 0), (5, 7, 1)]:
+        ep = {
+            "dataset_from_index": start,
+            "dataset_to_index": stop,
+            "data/chunk_index": 0,
+            "data/file_index": file_id,
+        }
+        for cam in cameras:
+            ep.update(
+                {
+                    f"videos/{cam}/chunk_index": 0,
+                    f"videos/{cam}/file_index": file_id,
+                    f"videos/{cam}/from_timestamp": start / 30,
+                }
+            )
+        episodes.append(ep)
+    pq.write_table(pa.Table.from_pylist(episodes[::-1]), meta_dir / "file-000.parquet")
+    states = np.arange(7, dtype=np.float32)[:, None] * np.ones((1, 16), np.float32)
+    # The stored chunk at frame 1 deliberately ends at a subtask boundary.
+    actions = np.repeat(states, horizon, axis=1) if packed else states
+    for file_id, (start, stop) in enumerate([(0, 5), (5, 7)]):
+        path = tmp_path / info["data_path"].format(chunk_index=0, file_index=file_id)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        table = pa.table(
+            {
+                state_key: states[start:stop].tolist(),
+                action_key: actions[start:stop].tolist(),
+                "task_index": [0, 0, 1, 0, 1, 0, 1][start:stop],
+                "timestamp": [0, 1 / 30, 2 / 30, 0, 1 / 30, 0, 1 / 30][start:stop],
+            }
+        )
+        pq.write_table(table, path, row_group_size=2)
+
+    video_calls = []
+
+    class Decoder:
+        metadata = SimpleNamespace(average_fps=30)
+
+        def __init__(self, path):
+            self.path = path
+
+        def __getitem__(self, frame):
+            video_calls.append((self.path, frame))
+            return torch.tensor([frame])
+
+    monkeypatch.setattr(reader, "_video_decoder", Decoder)
+    dataset = reader.TianjiV3Dataset(tmp_path, info, horizon)
+    assert len(dataset) == 7
+    expected = [1, 1, 1] if packed else [1, 2, 2]
+    np.testing.assert_array_equal(dataset[1]["actions"][:, 0], expected)
+    assert dataset[3]["prompt"] == "grasp" and dataset[4]["prompt"] == "insert"
+    sample = dataset[6]
+    np.testing.assert_array_equal(sample["state"], states[6])
+    np.testing.assert_array_equal(sample["actions"], np.tile(states[6], (3, 1)))
+    assert video_calls[-3:] == [
+        (tmp_path / f"videos/{cam}/chunk-000/file-001.mp4", 6) for cam in cameras
+    ]
+    with pytest.raises(IndexError):
+        dataset[len(dataset)]
+    if packed:
+        with pytest.raises(ValueError, match="action values"):
+            reader.TianjiV3Dataset(tmp_path, info, horizon + 1)
+
+
 @pytest.mark.parametrize(
     "config_name,image_key,wrist_key,state_key,action_key",
     [

@@ -53,12 +53,12 @@ data:
   # Local LeRobot dataset root (must contain data/ and meta/).
   # Override via TIANJI_SFT_DATA_PATH or CLI: data.train_data_paths=/path/to/data
   train_data_paths: ${oc.env:TIANJI_SFT_DATA_PATH,/path/to/tianji_lerobot_dataset}
-  num_workers: 4
+  num_workers: 8
 
 actor:
   group_name: "ActorGroup"
   training_backend: "fsdp"
-  micro_batch_size: 16
+  micro_batch_size: 8
   global_batch_size: 64
   seed: 42
 

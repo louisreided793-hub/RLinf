@@ -35,6 +35,14 @@ def _load_dual_franka_sft_dataloader() -> SftDataLoaderBuilder:
     return build_dual_franka_sft_dataloader
 
 
+def _load_tianji_sft_dataloader() -> SftDataLoaderBuilder:
+    from rlinf.data.datasets.openpi.tianji_sft_data_loader import (
+        build_tianji_sft_dataloader,
+    )
+
+    return build_tianji_sft_dataloader
+
+
 def _load_official_openpi_sft_dataloader() -> SftDataLoaderBuilder:
     from rlinf.data.datasets.openpi.official_sft_data_loader import (
         build_official_openpi_sft_dataloader,
@@ -48,10 +56,11 @@ def _load_official_openpi_sft_dataloader() -> SftDataLoaderBuilder:
 _SFT_DATALOADER_BUILDERS = {
     "behavior": _load_behavior_sft_dataloader,
     "dualfranka": _load_dual_franka_sft_dataloader,
+    "tianji_stage1_joint": _load_tianji_sft_dataloader,
     "official": _load_official_openpi_sft_dataloader,
 }
 
-_DEDICATED_ENVS = ("behavior", "dualfranka")
+_DEDICATED_ENVS = ("behavior", "dualfranka", "tianji_stage1_joint")
 
 
 def _resolve_env(config_name: str) -> str:
@@ -76,12 +85,11 @@ def build_openpi_sft_dataloader(
 
         return build_dataloader(cfg, world_size, rank, data_paths, eval_dataset)
 
-    if bool(cfg.actor.model.openpi.get("use_rlt", False)):
-        return _load_official_openpi_sft_dataloader()(
-            cfg, world_size, rank, data_paths, eval_dataset
-        )
-
     env_type = _resolve_env(str(cfg.actor.model.openpi.config_name))
+    if env_type in ("behavior", "dualfranka") and cfg.actor.model.openpi.get(
+        "use_rlt", False
+    ):
+        env_type = "official"
     builder = _SFT_DATALOADER_BUILDERS[env_type]()
     return builder(cfg, world_size, rank, data_paths, eval_dataset)
 
