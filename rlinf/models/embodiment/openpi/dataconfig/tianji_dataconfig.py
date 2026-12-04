@@ -222,6 +222,7 @@ class TianjiDataConfig(DataConfigFactory):
 
     default_prompt: str | None = None
     repo_id: str = "tianji_stage1"
+    max_task_index: int | None = None
 
     @override
     def create(
@@ -320,6 +321,7 @@ class TianjiJointDataConfig(DataConfigFactory):
 
     default_prompt: str | None = None
     repo_id: str = "tianji_stage1_joint"
+    max_task_index: int | None = None
 
     @override
     def create(

@@ -17,28 +17,61 @@
 from __future__ import annotations
 
 import json
+import os
 from bisect import bisect_right
 from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
 import numpy as np
+from omegaconf import OmegaConf
+
+_DEFAULT_VIDEO_DECODER_CACHE_SIZE = max(
+    1, int(os.environ.get("TIANJI_VIDEO_DECODER_CACHE_SIZE", "640"))
+)
+_DEFAULT_VIDEO_SEEK_MODE = os.environ.get("TIANJI_VIDEO_SEEK_MODE", "approximate")
 
 
-@lru_cache(maxsize=12)
+@lru_cache(maxsize=_DEFAULT_VIDEO_DECODER_CACHE_SIZE)
 def _video_decoder(path: Path):
     from torchcodec.decoders import VideoDecoder
 
-    # Each spawned data worker reuses a bounded set of CPU decoders.
+    # L0_v2 has 600 MP4 files (200 episodes x 3 camera views). Caching 640 CPU
+    # decoders per spawned worker (~1.8 GB RSS/worker on 1.8 TiB H100 nodes)
+    # keeps all episode decoders warm under global random shuffle.
+    # Verified on LoopSim 30 fps CFR H.264 exports (GOP=30): seek_mode="approximate"
+    # matches seek_mode="exact" bit-for-bit (max_abs_pixel_diff == 0) without
+    # scanning ~20k container packets on open.
     return VideoDecoder(
-        str(path), device="cpu", num_ffmpeg_threads=1, seek_mode="approximate"
+        str(path),
+        device="cpu",
+        num_ffmpeg_threads=1,
+        seek_mode=_DEFAULT_VIDEO_SEEK_MODE,
     )
+
+
+def _resolve_max_task_index(cfg: Any) -> int | None:
+    cfg_val = OmegaConf.select(
+        cfg, "actor.model.openpi_data.max_task_index", default=None
+    )
+    if cfg_val is not None:
+        return int(cfg_val)
+    env_val = os.environ.get("TIANJI_SFT_MAX_TASK_INDEX", "").strip()
+    if env_val:
+        return int(env_val)
+    return None
 
 
 class TianjiV3Dataset:
     """Read a frame, its task and synchronized cameras, and an absolute action window."""
 
-    def __init__(self, root: Path, info: dict, horizon: int):
+    def __init__(
+        self,
+        root: Path,
+        info: dict,
+        horizon: int,
+        max_task_index: int | None = None,
+    ):
         import pandas as pd
         import pyarrow.parquet as pq
         from datasets import Dataset
@@ -107,8 +140,28 @@ class TianjiV3Dataset:
             raise ValueError(
                 f"LeRobot episode ranges cover {start} frames; parquet has {len(self.rows)}, metadata has {info['total_frames']}"
             )
+        self.max_task_index = (
+            int(max_task_index) if max_task_index is not None else None
+        )
+        self._valid_mask: np.ndarray | None = None
+        self._valid_indices: np.ndarray | None = None
+        if self.max_task_index is not None:
+            task_col = np.asarray(
+                self.rows.data.column("task_index").to_numpy(zero_copy_only=False),
+                dtype=np.int64,
+            )
+            valid_mask = task_col <= self.max_task_index
+            valid_indices = np.flatnonzero(valid_mask)
+            if len(valid_indices) == 0:
+                raise ValueError(
+                    f"No frames with task_index <= {self.max_task_index} found under {root}"
+                )
+            self._valid_mask = valid_mask
+            self._valid_indices = valid_indices
 
     def __len__(self) -> int:
+        if self._valid_indices is not None:
+            return len(self._valid_indices)
         return len(self.rows)
 
     def __getitem__(self, index: int) -> dict:
@@ -116,13 +169,21 @@ class TianjiV3Dataset:
 
         if not 0 <= index < len(self):
             raise IndexError(index)
-        ep = self.episodes[bisect_right(self.ends, index)]
-        end = (
-            index + 1
-            if self.precomputed
-            else min(index + self.horizon, ep["dataset_to_index"])
+        raw_index = (
+            int(self._valid_indices[index])
+            if self._valid_indices is not None
+            else int(index)
         )
-        rows = self.rows[index:end]
+        ep = self.episodes[bisect_right(self.ends, raw_index)]
+        if self.precomputed:
+            end = raw_index + 1
+        else:
+            end = min(raw_index + self.horizon, ep["dataset_to_index"])
+            if self._valid_mask is not None:
+                invalid_rel = np.flatnonzero(~self._valid_mask[raw_index:end])
+                if len(invalid_rel) > 0:
+                    end = max(raw_index + 1, raw_index + int(invalid_rel[0]))
+        rows = self.rows[raw_index:end]
         actions = pc.list_flatten(rows[self.action_key]).to_numpy().reshape(-1, 16)
         if len(actions) < self.horizon:
             actions = np.pad(
@@ -157,6 +218,8 @@ def build_tianji_sft_dataloader(
 ) -> tuple[Any, Any]:
     """Use the v3 reader for local v3 data and the official loader for other sources."""
     from rlinf.data.datasets.openpi.official_sft_data_loader import (
+        EpochOffsetDistributedSampler,
+        FiniteOpenPIDataLoader,
         build_official_openpi_sft_config,
         build_official_openpi_sft_dataloader,
     )
@@ -177,24 +240,30 @@ def build_tianji_sft_dataloader(
         )
 
     from openpi.training import data_loader
-    from torch.utils.data.distributed import DistributedSampler
 
     config = build_official_openpi_sft_config(cfg, world_size, data_paths, eval_dataset)
     data_config = config.data.create(config.assets_dirs, config.model)
-    raw = TianjiV3Dataset(root, info, config.model.action_horizon)
+    max_task_index = _resolve_max_task_index(cfg)
+    raw = TianjiV3Dataset(
+        root, info, config.model.action_horizon, max_task_index=max_task_index
+    )
     dataset = data_loader.transform_dataset(raw, data_config)
-    sampler = None
-    if world_size > 1:
-        sampler = DistributedSampler(
-            dataset, world_size, rank, shuffle=not eval_dataset, drop_last=True
-        )
+    sampler = EpochOffsetDistributedSampler(
+        dataset,
+        num_replicas=world_size,
+        rank=rank,
+        shuffle=not eval_dataset,
+        seed=config.seed,
+        drop_last=True,
+    )
     loader = data_loader.TorchDataLoader(
         dataset,
         local_batch_size=config.batch_size // world_size,
-        shuffle=sampler is None and not eval_dataset,
+        shuffle=False,
         sampler=sampler,
         num_workers=config.num_workers,
         seed=config.seed,
         framework="pytorch",
     )
-    return data_loader.DataLoaderImpl(data_config, loader), data_config
+    wrapped = FiniteOpenPIDataLoader(data_loader.DataLoaderImpl(data_config, loader))
+    return wrapped, data_config

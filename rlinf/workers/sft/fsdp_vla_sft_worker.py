@@ -11,6 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+import logging
 import os
 from typing import Any
 
@@ -23,6 +24,14 @@ from rlinf.data.datasets.common.epoch import forward_set_epoch
 from rlinf.models.embodiment.base_policy import ForwardType
 from rlinf.utils.utils import get_rng_state, seed_everything, set_rng_state
 from rlinf.workers.sft.fsdp_sft_worker import FSDPSftWorker
+
+
+def _is_openpi_resumable_dataloader(data_loader: Any) -> bool:
+    if data_loader is None or isinstance(data_loader, StatefulDataLoader):
+        return False
+    if hasattr(data_loader, "state_dict") and hasattr(data_loader, "load_state_dict"):
+        return True
+    return getattr(data_loader, "_data_loader", None) is not None
 
 
 class FSDPVlaSftWorker(FSDPSftWorker):
@@ -117,25 +126,46 @@ class FSDPVlaSftWorker(FSDPSftWorker):
 
     def _save_data_checkpoint(self, save_path: str) -> None:
         """Save per-rank data order and RNG state alongside the model checkpoint."""
+        state: dict[str, Any] | None = None
         if isinstance(self.data_loader, StatefulDataLoader):
             state = self.data_loader.state_dict()
             state["_rlinf_data_epoch"] = self._data_epoch
+            state["_rlinf_data_iter_offset"] = getattr(self, "_data_iter_offset", 0)
+        elif _is_openpi_resumable_dataloader(self.data_loader):
+            loader_state = (
+                dict(self.data_loader.state_dict())
+                if hasattr(self.data_loader, "state_dict")
+                else {}
+            )
+            worker_offset = int(getattr(self, "_data_iter_offset", 0))
+            loader_offset = int(
+                loader_state.get("_rlinf_data_iter_offset", worker_offset)
+            )
+            iter_offset = loader_offset if loader_offset > 0 else worker_offset
+            state = {
+                **loader_state,
+                "_rlinf_data_epoch": int(self._data_epoch),
+                "_rlinf_data_iter_offset": iter_offset,
+            }
 
-            all_states = [None] * self._world_size
-            torch.distributed.all_gather_object(all_states, state)
+        if state is None:
+            return
 
-            if self._rank == 0:
-                torch.save(all_states, os.path.join(save_path, "data.pt"))
+        all_states = [None] * self._world_size
+        torch.distributed.all_gather_object(all_states, state)
 
-            torch.distributed.barrier()
+        if self._rank == 0:
+            torch.save(all_states, os.path.join(save_path, "data.pt"))
 
-            rng_state = get_rng_state()
-            all_rng_states = [None] * self._world_size
-            torch.distributed.all_gather_object(all_rng_states, rng_state)
-            if self._rank == 0:
-                torch.save(all_rng_states, os.path.join(save_path, "rng.pt"))
+        torch.distributed.barrier()
 
-            torch.distributed.barrier()
+        rng_state = get_rng_state()
+        all_rng_states = [None] * self._world_size
+        torch.distributed.all_gather_object(all_rng_states, rng_state)
+        if self._rank == 0:
+            torch.save(all_rng_states, os.path.join(save_path, "rng.pt"))
+
+        torch.distributed.barrier()
 
     def load_checkpoint(self, load_path: str) -> None:
         super().load_checkpoint(load_path)
@@ -143,22 +173,50 @@ class FSDPVlaSftWorker(FSDPSftWorker):
 
     def _load_data_checkpoint(self, load_path: str) -> None:
         """Restore data order before the RNG state used by the next model forward."""
-        if isinstance(self.data_loader, StatefulDataLoader):
-            all_states = torch.load(
-                os.path.join(load_path, "data.pt"), weights_only=False
+        is_stateful = isinstance(self.data_loader, StatefulDataLoader)
+        is_openpi = _is_openpi_resumable_dataloader(self.data_loader)
+        if not (is_stateful or is_openpi):
+            return
+
+        data_path = os.path.join(load_path, "data.pt")
+        if not os.path.exists(data_path):
+            logging.warning(
+                "No data checkpoint found at %s; keeping fresh dataloader iterator.",
+                data_path,
             )
-            state = all_states[self._rank]
-            self._data_epoch = state.pop("_rlinf_data_epoch", 0)
-            forward_set_epoch(self.data_loader, self._data_epoch)
+            return
+
+        all_states = torch.load(data_path, weights_only=False)
+        state = dict(all_states[self._rank])
+        self._data_epoch = int(state.pop("_rlinf_data_epoch", 0))
+        iter_offset = int(state.pop("_rlinf_data_iter_offset", 0))
+        self._data_iter_offset = iter_offset
+        forward_set_epoch(self.data_loader, self._data_epoch)
+
+        if is_stateful:
             self.data_loader.load_state_dict(state)
             self.data_iter = iter(self.data_loader)
+        else:
+            if hasattr(self.data_loader, "load_state_dict"):
+                self.data_loader.load_state_dict(
+                    {"_rlinf_data_iter_offset": iter_offset, **state}
+                )
+            else:
+                openpi_loader = getattr(self.data_loader, "_data_loader", None)
+                torch_loader = getattr(openpi_loader, "_data_loader", None) or getattr(
+                    openpi_loader, "torch_loader", None
+                )
+                sampler = getattr(torch_loader, "sampler", None)
+                if sampler is not None and hasattr(sampler, "set_start_batch"):
+                    sampler.set_start_batch(iter_offset, torch_loader.batch_size)
+            self.data_iter = iter(self.data_loader)
 
-            rng_path = os.path.join(load_path, "rng.pt")
-            if os.path.exists(rng_path):
-                all_rng_states = torch.load(rng_path, weights_only=False)
-                set_rng_state(all_rng_states[self._rank])
+        rng_path = os.path.join(load_path, "rng.pt")
+        if os.path.exists(rng_path):
+            all_rng_states = torch.load(rng_path, weights_only=False)
+            set_rng_state(all_rng_states[self._rank])
 
-            torch.distributed.barrier()
+        torch.distributed.barrier()
 
     def get_max_steps_per_epoch(self):
         if self.data_loader is None:

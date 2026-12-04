@@ -6361,3 +6361,384 @@ def test_dataset_factory_import_does_not_require_gym():
         text=True,
     )
     assert result.returncode == 0, result.stderr
+def _make_minimal_openpi_batch_dataset(num_samples: int, decode_spy: list[int] | None = None):
+    """Dataset yielding minimal OpenPI Observation-compatible sample dicts."""
+
+    class _MinimalOpenPIDataset(torch.utils.data.Dataset):
+        def __init__(self) -> None:
+            self.epochs_seen: list[int] = []
+
+        def set_epoch(self, epoch: int) -> None:
+            self.epochs_seen.append(int(epoch))
+
+        def __len__(self) -> int:
+            return num_samples
+
+        def __getitem__(self, index: int) -> dict:
+            idx = int(index)
+            if decode_spy is not None:
+                decode_spy.append(idx)
+            return {
+                "image": {
+                    "base_0_rgb": np.zeros((4, 4, 3), dtype=np.uint8),
+                },
+                "image_mask": {
+                    "base_0_rgb": np.bool_(True),
+                },
+                "state": np.full((32,), float(idx), dtype=np.float32),
+                "actions": np.full((4, 32), float(idx), dtype=np.float32),
+            }
+
+    return _MinimalOpenPIDataset()
+
+
+def test_forward_set_epoch_unwraps_openpi_dataloader_impl():
+    pytest.importorskip("openpi")
+    from openpi.training import config as openpi_config
+    from openpi.training import data_loader as openpi_dl
+    from torch.utils.data.distributed import DistributedSampler
+
+    from rlinf.data.datasets.common.epoch import forward_set_epoch
+    from rlinf.data.datasets.openpi.official_sft_data_loader import (
+        EpochOffsetDistributedSampler,
+        FiniteOpenPIDataLoader,
+        get_official_openpi_sft_num_batches,
+        is_official_openpi_sft_dataloader,
+    )
+
+    raw_ds = _make_minimal_openpi_batch_dataset(16)
+    wrapped_ds = openpi_dl.TransformedDataset(raw_ds, [])
+    sampler = DistributedSampler(wrapped_ds, num_replicas=2, rank=0, shuffle=True, seed=7)
+    torch_dl = openpi_dl.TorchDataLoader(
+        wrapped_ds,
+        local_batch_size=2,
+        shuffle=False,
+        sampler=sampler,
+        num_workers=0,
+        seed=7,
+        framework="pytorch",
+    )
+    raw_impl = openpi_dl.DataLoaderImpl(openpi_config.DataConfig(), torch_dl)
+    forward_set_epoch(raw_impl, 3)
+    assert sampler.epoch == 3
+    assert raw_ds.epochs_seen[-1] == 3
+
+    offset_sampler = EpochOffsetDistributedSampler(
+        wrapped_ds, num_replicas=2, rank=1, shuffle=True, seed=7
+    )
+    offset_sampler.set_start_batch(2, 2)
+    torch_dl_2 = openpi_dl.TorchDataLoader(
+        wrapped_ds,
+        local_batch_size=2,
+        shuffle=False,
+        sampler=offset_sampler,
+        num_workers=0,
+        seed=7,
+        framework="pytorch",
+    )
+    finite = FiniteOpenPIDataLoader(
+        openpi_dl.DataLoaderImpl(openpi_config.DataConfig(), torch_dl_2)
+    )
+    assert is_official_openpi_sft_dataloader(finite)
+    assert get_official_openpi_sft_num_batches(finite) == 4
+    assert len(finite) == 4
+
+    forward_set_epoch(finite, 5)
+    assert offset_sampler.epoch == 5
+    assert offset_sampler._start_index == 0
+    assert raw_ds.epochs_seen[-1] == 5
+
+
+def test_openpi_finite_dataloader_multi_epoch_stop_iteration_and_distinct_permutations():
+    pytest.importorskip("openpi")
+    from openpi.training import config as openpi_config
+    from openpi.training import data_loader as openpi_dl
+
+    from rlinf.data.datasets.common.epoch import forward_set_epoch
+    from rlinf.data.datasets.openpi.official_sft_data_loader import (
+        EpochOffsetDistributedSampler,
+        FiniteOpenPIDataLoader,
+    )
+
+    num_samples = 24
+    world_size = 2
+    local_batch_size = 2
+
+    def build_rank_loader(rank: int) -> FiniteOpenPIDataLoader:
+        ds = _make_minimal_openpi_batch_dataset(num_samples)
+        sampler = EpochOffsetDistributedSampler(
+            ds,
+            num_replicas=world_size,
+            rank=rank,
+            shuffle=True,
+            seed=42,
+            drop_last=True,
+        )
+        tdl = openpi_dl.TorchDataLoader(
+            ds,
+            local_batch_size=local_batch_size,
+            shuffle=False,
+            sampler=sampler,
+            num_workers=0,
+            seed=42,
+            framework="pytorch",
+        )
+        return FiniteOpenPIDataLoader(
+            openpi_dl.DataLoaderImpl(openpi_config.DataConfig(), tdl)
+        )
+
+    loader_r0 = build_rank_loader(0)
+    loader_r1 = build_rank_loader(1)
+
+    rank0_orders: list[list[int]] = []
+    rank1_orders: list[list[int]] = []
+    for epoch in (0, 1, 2):
+        forward_set_epoch(loader_r0, epoch)
+        forward_set_epoch(loader_r1, epoch)
+
+        it0 = iter(loader_r0)
+        it1 = iter(loader_r1)
+        batches_r0 = list(it0)
+        batches_r1 = list(it1)
+        # Finite single-epoch pass must raise StopIteration after 6 batches/rank.
+        assert len(batches_r0) == 6
+        assert len(batches_r1) == 6
+        with pytest.raises(StopIteration):
+            next(it0)
+
+        ids_r0 = [
+            int(v)
+            for obs, _ in batches_r0
+            for v in obs.state[:, 0].tolist()
+        ]
+        ids_r1 = [
+            int(v)
+            for obs, _ in batches_r1
+            for v in obs.state[:, 0].tolist()
+        ]
+        # Across both ranks, each epoch visits all 24 samples without overlap.
+        assert sorted(ids_r0 + ids_r1) == list(range(num_samples))
+        rank0_orders.append(ids_r0)
+        rank1_orders.append(ids_r1)
+
+    assert rank0_orders[0] != rank0_orders[1]
+    assert rank0_orders[1] != rank0_orders[2]
+    assert rank0_orders[0] != rank0_orders[2]
+    assert rank1_orders[0] != rank1_orders[1]
+    assert rank1_orders[1] != rank1_orders[2]
+
+
+def test_openpi_vla_sft_data_checkpoint_resumes_mid_epoch_without_redecoding(
+    tmp_path, monkeypatch
+):
+    pytest.importorskip("openpi")
+    from openpi.training import config as openpi_config
+    from openpi.training import data_loader as openpi_dl
+
+    from rlinf.data.datasets.common.epoch import forward_set_epoch
+    from rlinf.data.datasets.openpi.official_sft_data_loader import (
+        EpochOffsetDistributedSampler,
+        FiniteOpenPIDataLoader,
+    )
+    from rlinf.utils.utils import get_rng_state, set_rng_state
+    from rlinf.workers.sft.fsdp_vla_sft_worker import FSDPVlaSftWorker
+
+    def gather_object(output, obj):
+        output[0] = copy.deepcopy(obj)
+
+    monkeypatch.setattr(torch.distributed, "all_gather_object", gather_object)
+    monkeypatch.setattr(torch.distributed, "barrier", lambda: None)
+
+    def make_openpi_worker(decode_spy: list[int]) -> FSDPVlaSftWorker:
+        ds = _make_minimal_openpi_batch_dataset(40, decode_spy=decode_spy)
+        sampler = EpochOffsetDistributedSampler(
+            ds,
+            num_replicas=2,
+            rank=0,
+            shuffle=True,
+            seed=19,
+            drop_last=True,
+        )
+        tdl = openpi_dl.TorchDataLoader(
+            ds,
+            local_batch_size=2,
+            shuffle=False,
+            sampler=sampler,
+            num_workers=0,
+            seed=19,
+            framework="pytorch",
+        )
+        worker = object.__new__(FSDPVlaSftWorker)
+        worker._rank = 0
+        worker._world_size = 2
+        worker._data_epoch = 0
+        worker._data_iter_offset = 0
+        worker.data_loader = FiniteOpenPIDataLoader(
+            openpi_dl.DataLoaderImpl(openpi_config.DataConfig(), tdl)
+        )
+        worker.data_iter = iter(worker.data_loader)
+        return worker
+
+    original_rng = get_rng_state()
+    try:
+        uninterrupted_decodes: list[int] = []
+        uninterrupted = make_openpi_worker(uninterrupted_decodes)
+        uninterrupted._data_epoch = 2
+        forward_set_epoch(uninterrupted.data_loader, uninterrupted._data_epoch)
+        uninterrupted.data_iter = iter(uninterrupted.data_loader)
+        # Consume 4 of the 10 batches in epoch 2 (8 decoded samples on rank 0).
+        for _ in range(4):
+            next(uninterrupted.data_iter)
+            uninterrupted._data_iter_offset += 1
+        assert len(uninterrupted_decodes) == 8
+
+        uninterrupted._save_data_checkpoint(str(tmp_path))
+        assert (tmp_path / "data.pt").is_file()
+        assert (tmp_path / "rng.pt").is_file()
+
+        expected_torch = torch.rand(3)
+        expected_numpy = np.random.random(3)
+        expected_python = random.random()
+        expected_remaining = [
+            int(v)
+            for obs, _ in uninterrupted.data_iter
+            for v in obs.state[:, 0].tolist()
+        ]
+        assert len(expected_remaining) == 12
+
+        uninterrupted._data_epoch += 1
+        forward_set_epoch(uninterrupted.data_loader, uninterrupted._data_epoch)
+        expected_epoch3 = [
+            int(v)
+            for obs, _ in uninterrupted.data_loader
+            for v in obs.state[:, 0].tolist()
+        ]
+        assert len(expected_epoch3) == 20
+
+        resumed_decodes: list[int] = []
+        resumed = make_openpi_worker(resumed_decodes)
+        assert len(resumed_decodes) == 0
+        torch.manual_seed(999)
+        np.random.seed(999)
+        random.seed(999)
+        resumed._load_data_checkpoint(str(tmp_path))
+
+        # Fast-forwarding via EpochOffsetDistributedSampler must decode 0 skipped frames!
+        assert len(resumed_decodes) == 0
+        assert resumed._data_epoch == 2
+        assert resumed._data_iter_offset == 4
+        torch.testing.assert_close(torch.rand(3), expected_torch, rtol=0, atol=0)
+        np.testing.assert_array_equal(np.random.random(3), expected_numpy)
+        assert random.random() == expected_python
+
+        actual_remaining = [
+            int(v)
+            for obs, _ in resumed.data_iter
+            for v in obs.state[:, 0].tolist()
+        ]
+        assert actual_remaining == expected_remaining
+        # Exactly the 12 remaining samples in epoch 2 were decoded (never the 8 skipped ones).
+        assert resumed_decodes == expected_remaining
+
+        resumed._data_epoch += 1
+        forward_set_epoch(resumed.data_loader, resumed._data_epoch)
+        actual_epoch3 = [
+            int(v)
+            for obs, _ in resumed.data_loader
+            for v in obs.state[:, 0].tolist()
+        ]
+        assert actual_epoch3 == expected_epoch3
+    finally:
+        set_rng_state(original_rng)
+
+
+@pytest.mark.parametrize("packed", [False, True])
+def test_tianji_v3_dataset_max_task_index_filtering(tmp_path, monkeypatch, packed):
+    import pandas as pd
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    from rlinf.data.datasets.openpi import tianji_sft_data_loader as reader
+
+    horizon = 3
+    state_key, action_key = (
+        ("observation.state", "action") if packed else ("state", "actions")
+    )
+    cameras = (
+        (
+            "observation.images.cam_high",
+            "observation.images.cam_left_wrist",
+            "observation.images.cam_right_wrist",
+        )
+        if packed
+        else ("image", "extra_view_image-0", "extra_view_image-1")
+    )
+    info = {
+        "features": {
+            state_key: {"shape": [16]},
+            action_key: {"shape": [48 if packed else 16]},
+        },
+        "data_path": "data/chunk-{chunk_index:03d}/file-{file_index:03d}.parquet",
+        "video_path": "videos/{video_key}/chunk-{chunk_index:03d}/file-{file_index:03d}.mp4",
+        "total_frames": 6,
+    }
+    meta_dir = tmp_path / "meta/episodes/chunk-000"
+    meta_dir.mkdir(parents=True)
+    pd.DataFrame(
+        {"task_index": [0, 1, 2]},
+        index=pd.Index(["pick", "place", "tighten"], name="task"),
+    ).to_parquet(tmp_path / "meta/tasks.parquet")
+
+    ep = {
+        "dataset_from_index": 0,
+        "dataset_to_index": 6,
+        "data/chunk_index": 0,
+        "data/file_index": 0,
+    }
+    for cam in cameras:
+        ep.update(
+            {
+                f"videos/{cam}/chunk_index": 0,
+                f"videos/{cam}/file_index": 0,
+                f"videos/{cam}/from_timestamp": 0.0,
+            }
+        )
+    pq.write_table(pa.Table.from_pylist([ep]), meta_dir / "file-000.parquet")
+
+    states = np.arange(6, dtype=np.float32)[:, None] * np.ones((1, 16), np.float32)
+    actions = np.repeat(states, horizon, axis=1) if packed else states
+    data_file = tmp_path / "data/chunk-000/file-000.parquet"
+    data_file.parent.mkdir(parents=True, exist_ok=True)
+    pq.write_table(
+        pa.table(
+            {
+                state_key: states.tolist(),
+                action_key: actions.tolist(),
+                "task_index": [0, 0, 1, 1, 2, 2],
+                "timestamp": [i / 30.0 for i in range(6)],
+            }
+        ),
+        data_file,
+    )
+
+    class _DummyDecoder:
+        metadata = SimpleNamespace(average_fps=30)
+
+        def __init__(self, path):
+            self.path = path
+
+        def __getitem__(self, frame):
+            return torch.tensor([frame])
+
+    monkeypatch.setattr(reader, "_video_decoder", _DummyDecoder)
+    filtered = reader.TianjiV3Dataset(tmp_path, info, horizon, max_task_index=1)
+    assert len(filtered) == 4
+    assert [filtered[i]["prompt"] for i in range(4)] == [
+        "pick",
+        "pick",
+        "place",
+        "place",
+    ]
+    # At index 3 (last kept frame before task_index=2), single-step actions clamp at frame 3.
+    expected_actions = [3.0, 3.0, 3.0]
+    np.testing.assert_array_equal(filtered[3]["actions"][:, 0], expected_actions)

@@ -1,4 +1,19 @@
 # Tianji 16D Joint Pi0.5 SFT (60-step horizon @ 30 Hz = 2.0 s chunks).
+# Tuned for single-node 8xH100 80GB (NVSwitch, 168 vCPUs, 1.8 TiB RAM).
+#
+# Memory & throughput profile on 8xH100 80GB (81,559 MiB, P = 3.353B params):
+#   - sharding_strategy: "shard_grad_op" (ZeRO-2; avoids backward weight all-gathers)
+#   - Static states + CUDA/NCCL/allocator pools: ~36.1 GB
+#     (sharded FP32 master params 1.68 GB + sharded FP32 grads 1.68 GB +
+#      sharded FP32 AdamW moments 3.35 GB + unsharded BF16/FP32 forward/grad
+#      working buffers & NCCL/allocator pools ~29.4 GB)
+#   - Per-sample activations (3x 224x224 SigLIP + 200 text + 60 action tokens): ~2.8 GB
+#   - micro_batch_size: 8 -> ~58.5 GB / 81.5 GB (~23 GB safe headroom on H100 80GB)
+#   - global_batch_size: 128 (8 GPUs x mbs=8 x grad_accum=2)
+#   - data.num_workers: 8 (64 CPU workers across 168 vCPUs, warm 640-decoder LRU cache)
+#   - Alternative zero-accum profile: sharding_strategy: "full_shard" +
+#     forward_prefetch: True + limit_all_gathers: True + micro_batch_size: 16
+#     (grad_accum=1, global_batch_size: 128, ~52-60 GB / 81.5 GB).
 #
 # Quickstart:
 #   1. Compute quantile norm_stats on the exported LeRobot dataset:
@@ -45,9 +60,9 @@ runner:
     logger_backends: ["tensorboard"]
 
   max_epochs: -1
-  max_steps: 20000
+  max_steps: 60000
   val_check_interval: -1
-  save_interval: 2000
+  save_interval: 15000
 
 data:
   # Local LeRobot dataset root (must contain data/ and meta/).
@@ -59,7 +74,7 @@ actor:
   group_name: "ActorGroup"
   training_backend: "fsdp"
   micro_batch_size: 8
-  global_batch_size: 64
+  global_batch_size: 128
   seed: 42
 
   model:
@@ -96,6 +111,7 @@ actor:
       action_expert_variant: "gemma_300m"
       max_token_len: 200
       discrete_state_input: True
+      torch_compile: False
 
       # Set use_rlt: True (plus rlt_* below and fsdp_config rlt_features fp32
       # rules from realworld_rlt_stage1_sft_openpi_pi05.yaml) when training
@@ -125,7 +141,7 @@ actor:
 
   fsdp_config:
     strategy: "fsdp"
-    sharding_strategy: "no_shard"
+    sharding_strategy: "shard_grad_op"
     use_orig_params: True
     gradient_checkpointing: False
     # If use_rlt: True is enabled above, also add:
