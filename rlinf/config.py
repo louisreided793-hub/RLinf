@@ -1493,7 +1493,9 @@ def _validate_tianji_prefetch(cfg, model_cfg):
         )
     stages = int(OmegaConf.select(model_cfg, "num_stage_actors", default=0) or 0)
     onehot = int(os.environ.get("RLT_NUM_STAGES", "8"))
-    assert stages <= onehot, f"num_stage_actors={stages} exceeds RLT_NUM_STAGES={onehot}"
+    assert stages <= onehot, (
+        f"num_stage_actors={stages} exceeds RLT_NUM_STAGES={onehot}"
+    )
     if stages > 0:
         dim = int(OmegaConf.select(model_cfg, "stage_onehot_dim", default=8))
         assert dim == onehot, (
@@ -2260,6 +2262,13 @@ def validate_sft_cfg(cfg: DictConfig) -> DictConfig:
     )
 
     with open_dict(cfg):
+        if cfg.data.get("multi_source_enabled", False):
+            ds_dirs = cfg.data.get("dataset_dirs", None)
+            assert ds_dirs and len(ds_dirs) > 0, (
+                "data.multi_source_enabled=True requires non-empty data.dataset_dirs"
+            )
+            if cfg.data.get("train_data_paths", None) is None:
+                cfg.data.train_data_paths = str(ds_dirs[0])
         if cfg.data.get("train_data_paths", None) is None:
             # if train_data_paths is None, the code will just eval the model
             assert cfg.data.get("val_data_paths", None) is not None, (

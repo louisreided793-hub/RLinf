@@ -1,0 +1,120 @@
+# Hydra SFT config for Johor 8xH100 RLinf (tianji_hil branch):
+# Fresh Co-Training from pi05_base ($TIANJI_PI05_BASE_PATH) on weighted L0_v2 + DAgger mixture.
+#
+# Quickstart:
+#   bash scripts/run_johor_h100_dagger_sft.sh \
+#     --l0 /vePFS/gary/data/toy_car_bulldozer_sub18_L0_anchor_v2_200_lerobot_v30/pi05_subtask_v30 \
+#     --dagger /vePFS/gary/data/toy_car_dagger_r1_lerobot_v30/pi05_subtask_v30
+
+defaults:
+  - model/pi0_5@actor.model
+  - hybrid_engines/openpi_fsdp@actor.fsdp_config
+  - override hydra/job_logging: stdout
+  - _self_
+
+hydra:
+  run:
+    dir: .
+  output_subdir: null
+  searchpath:
+    - file://${oc.env:EMBODIED_PATH}/config/
+
+cluster:
+  num_nodes: 1
+  component_placement:
+    actor,env,rollout: all
+
+runner:
+  task_type: sft
+  logger:
+    log_path: ${oc.env:TIANJI_RUN_DIR,../results}
+    project_name: rlinf
+    experiment_name: "tianji_joint_dagger_sft_openpi_pi05"
+    logger_backends: ["tensorboard"]
+
+  max_epochs: -1
+  max_steps: 60000
+  val_check_interval: -1
+  save_interval: 15000
+
+data:
+  # Multi-root immutable LeRobot v3.0 (pi05_subtask_v30) weighted mixture:
+  #   - L0_v2 nominal anchor shard (~65%) prevents catastrophic forgetting on early subtasks
+  #   - DAgger expert recovery shard(s) (~35%) teach off-nominal recovery funnels
+  multi_source_enabled: True
+  train_data_paths: ${oc.env:TIANJI_L0_DATA_PATH,/vePFS/gary/data/toy_car_bulldozer_sub18_L0_anchor_v2_200_lerobot_v30/pi05_subtask_v30}
+  dataset_dirs:
+    - ${oc.env:TIANJI_L0_DATA_PATH,/vePFS/gary/data/toy_car_bulldozer_sub18_L0_anchor_v2_200_lerobot_v30/pi05_subtask_v30}
+    - ${oc.env:TIANJI_DAGGER_DATA_PATH,/vePFS/gary/data/toy_car_dagger_r1_lerobot_v30/pi05_subtask_v30}
+  dataset_weights: [0.65, 0.35]
+  require_expert_only_flags: [False, True]
+  num_workers: 8
+
+actor:
+  group_name: "ActorGroup"
+  training_backend: "fsdp"
+  micro_batch_size: 8
+  global_batch_size: 64
+  seed: 42
+
+  model:
+    precision: fp32
+    model_type: "openpi"
+    pi05: True
+    is_lora: False
+    model_path: ${oc.env:TIANJI_PI05_BASE_PATH,/vePFS/gary/checkpoints/pi05_base_openpi}
+    num_action_chunks: 60
+    action_dim: 16
+    add_value_head: False
+    num_steps: 4
+    openpi_data:
+      repo_id: "tianji_stage1_joint_h60"
+      norm_stats_path: ${oc.env:TIANJI_SFT_NORM_STATS_PATH,/vePFS/gary/runs/tianji_pi05_dagger/norm_stats.json}
+
+    openpi:
+      embed_dtype: bf16
+      task: sft
+      config_name: "tianji_stage1_joint_h60"
+      num_images_in_input: 3
+      train_expert_only: False
+      action_horizon: 60
+      action_chunk: ${actor.model.num_action_chunks}
+      action_env_dim: ${actor.model.action_dim}
+      num_steps: ${actor.model.num_steps}
+      model_action_dim: 32
+      paligemma_variant: "gemma_2b"
+      action_expert_variant: "gemma_300m"
+      max_token_len: 200
+      discrete_state_input: True
+      use_action_loss_mask: True
+      torch_compile: False
+      use_rlt: False
+
+  optim:
+    lr: 2.5e-5
+    adam_beta1: 0.9
+    adam_beta2: 0.95
+    adam_eps: 1.0e-08
+    weight_decay: 1e-10
+    clip_grad: 1.0
+    total_training_steps: ${runner.max_steps}
+    lr_warmup_steps: 1000
+    lr_scheduler: "openpi_cosine"
+    num_cycles: 0.5
+    min_lr: 2.5e-6
+
+  fsdp_config:
+    strategy: "fsdp"
+    sharding_strategy: "shard_grad_op"
+    use_orig_params: True
+    gradient_checkpointing: False
+    mixed_precision:
+      param_dtype: bf16
+      reduce_dtype: fp32
+      buffer_dtype: fp32
+
+reward:
+  use_reward_model: False
+
+critic:
+  use_critic_model: False

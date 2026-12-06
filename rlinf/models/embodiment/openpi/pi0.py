@@ -800,10 +800,23 @@ class Pi0(model.BaseModel):
             f"dim {self.action_dim}; got last dim {actions.shape[-1]}."
         )
 
+    @staticmethod
+    def _extract_sft_action_masks(
+        data: Any,
+    ) -> tuple[torch.Tensor | None, torch.Tensor | None]:
+        if isinstance(data, dict):
+            return data.get("action_valid_steps"), data.get("action_loss_mask")
+        return None, None
+
     def _reduce_sft_loss(
-        self, per_element_loss: torch.Tensor, use_action_chunk_loss: bool
+        self,
+        per_element_loss: torch.Tensor,
+        use_action_chunk_loss: bool,
+        *,
+        action_valid_steps: torch.Tensor | None = None,
+        action_loss_mask: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        """Mean flow-matching MSE, optionally restricted to the env action chunk.
+        """Mean flow-matching MSE, optionally restricted to chunk/valid horizon steps.
 
         ``per_element_loss`` is ``[B, action_horizon, action_dim]``. DAgger
         matches the old OpenPI wrapper by dropping padded action dims and
@@ -821,6 +834,23 @@ class Pi0(model.BaseModel):
                 else per_element_loss.shape[-1]
             )
             per_element_loss = per_element_loss[:, :horizon, :env_dim]
+        if getattr(self, "use_action_loss_mask", True) and (
+            action_loss_mask is not None or action_valid_steps is not None
+        ):
+            from rlinf.data.datasets.multi_source_lerobot_v3 import (
+                compute_masked_pi0_sft_loss,
+            )
+
+            if (
+                action_loss_mask is not None
+                and action_loss_mask.shape[1] > per_element_loss.shape[1]
+            ):
+                action_loss_mask = action_loss_mask[:, : per_element_loss.shape[1]]
+            return compute_masked_pi0_sft_loss(
+                per_element_loss,
+                action_valid_steps=action_valid_steps,
+                action_loss_mask=action_loss_mask,
+            )
         return per_element_loss.mean()
 
     def _sft_forward_with_rlt_prefix(
@@ -878,16 +908,27 @@ class Pi0(model.BaseModel):
         """Flow-matching SFT loss. Shared by SFT, DAgger, and PPO co-train."""
         del kwargs
         observation, actions = self._unpack_sft_batch(data)
+        valid_steps, loss_mask = self._extract_sft_action_masks(data)
         observation = self._observation_to_device(observation)
         actions = self._actions_to_device(actions)
         if not self.rlt_cfg.use_rlt:
             per_element_loss = self.compute_loss(observation, actions, train=True)
-            return self._reduce_sft_loss(per_element_loss, use_action_chunk_loss)
+            return self._reduce_sft_loss(
+                per_element_loss,
+                use_action_chunk_loss,
+                action_valid_steps=valid_steps,
+                action_loss_mask=loss_mask,
+            )
 
         per_element_loss, prefix_output, prefix_mask = (
             self._sft_forward_with_rlt_prefix(observation, actions)
         )
-        vla_loss = self._reduce_sft_loss(per_element_loss, use_action_chunk_loss)
+        vla_loss = self._reduce_sft_loss(
+            per_element_loss,
+            use_action_chunk_loss,
+            action_valid_steps=valid_steps,
+            action_loss_mask=loss_mask,
+        )
         rlt_loss, _ = self._rlt_forward(prefix_output, prefix_mask)
         return {
             "loss": rlt_loss + self.rlt_cfg.rlt_alpha * vla_loss,

@@ -155,6 +155,9 @@ def get_model(cfg: Any, torch_dtype: Any = None) -> Any:
             action_chunk=action_chunk,
             rlt_cfg=rlt_cfg,
         )
+        model.use_action_loss_mask = bool(
+            OmegaConf.select(model_cfg, "use_action_loss_mask", default=True)
+        )
     elif task == "eval":
         from rlinf.models.embodiment.openpi.tasks.eval import Pi0Eval
 

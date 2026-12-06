@@ -228,6 +228,63 @@ def build_tianji_sft_dataloader(
         resolve_lerobot_repo_id,
     )
 
+    if not eval_dataset and bool(
+        OmegaConf.select(cfg, "data.multi_source_enabled", default=False)
+    ):
+        from openpi.training import data_loader
+
+        from rlinf.data.datasets.multi_source_lerobot_v3 import (
+            MaskPreservingTransformedDataset,
+            MultiSourceLeRobotV3Dataset,
+            RLinfWeightedMixtureSampler,
+        )
+
+        dataset_dirs = list(OmegaConf.select(cfg, "data.dataset_dirs") or [])
+        if not dataset_dirs:
+            raise ValueError(
+                "data.multi_source_enabled=True requires data.dataset_dirs"
+            )
+        weights_cfg = OmegaConf.select(cfg, "data.dataset_weights", default=None)
+        dataset_weights = list(weights_cfg) if weights_cfg is not None else None
+        req_cfg = OmegaConf.select(cfg, "data.require_expert_only_flags", default=None)
+        require_flags = [bool(x) for x in req_cfg] if req_cfg is not None else None
+
+        config = build_official_openpi_sft_config(
+            cfg, world_size, str(dataset_dirs[0]), eval_dataset
+        )
+        data_config = config.data.create(config.assets_dirs, config.model)
+        max_task_index = _resolve_max_task_index(cfg)
+        local_batch_size = max(1, config.batch_size // world_size)
+        raw = MultiSourceLeRobotV3Dataset(
+            dataset_dirs,
+            dataset_weights,
+            horizon=config.model.action_horizon,
+            require_expert_only_flags=require_flags,
+            max_task_index=max_task_index,
+        )
+        transformed = data_loader.transform_dataset(raw, data_config)
+        dataset = MaskPreservingTransformedDataset(raw, transformed)
+        sampler = RLinfWeightedMixtureSampler(
+            raw,
+            num_replicas=world_size,
+            rank=rank,
+            seed=config.seed,
+            drop_last_batch_size=local_batch_size,
+        )
+        loader = data_loader.TorchDataLoader(
+            dataset,
+            local_batch_size=local_batch_size,
+            shuffle=False,
+            sampler=sampler,
+            num_workers=config.num_workers,
+            seed=config.seed,
+            framework="pytorch",
+        )
+        wrapped = FiniteOpenPIDataLoader(
+            data_loader.DataLoaderImpl(data_config, loader)
+        )
+        return wrapped, data_config
+
     repo_id = resolve_lerobot_repo_id(data_paths)
     root = resolve_lerobot_dataset_root(repo_id) if repo_id else None
     info_path = root / "meta/info.json" if root else None

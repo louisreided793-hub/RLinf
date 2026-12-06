@@ -49,13 +49,9 @@ class EpochOffsetDistributedSampler(DistributedSampler):
         super().set_epoch(epoch)
         self._start_index = 0
 
-    def set_start_batch(
-        self, batch_offset: int, batch_size: int | None = None
-    ) -> None:
+    def set_start_batch(self, batch_offset: int, batch_size: int | None = None) -> None:
         if batch_offset < 0:
-            raise ValueError(
-                f"batch_offset must be non-negative, got {batch_offset}"
-            )
+            raise ValueError(f"batch_offset must be non-negative, got {batch_offset}")
         step = max(1, int(batch_size or 1))
         self._start_index = int(batch_offset) * step
 
@@ -98,9 +94,7 @@ class FiniteOpenPIDataLoader:
 
     def set_start_batch(self, batch_offset: int) -> None:
         if batch_offset < 0:
-            raise ValueError(
-                f"batch_offset must be non-negative, got {batch_offset}"
-            )
+            raise ValueError(f"batch_offset must be non-negative, got {batch_offset}")
         self._pending_start_batch = int(batch_offset)
         self._iter_offset = int(batch_offset)
 
@@ -108,9 +102,7 @@ class FiniteOpenPIDataLoader:
         return {"_rlinf_data_iter_offset": self._iter_offset}
 
     def load_state_dict(self, state: Mapping[str, Any]) -> None:
-        offset = int(
-            state.get("_rlinf_data_iter_offset", state.get("iter_offset", 0))
-        )
+        offset = int(state.get("_rlinf_data_iter_offset", state.get("iter_offset", 0)))
         self.set_start_batch(offset)
 
     def __iter__(self):
@@ -150,9 +142,7 @@ class FiniteOpenPIDataLoader:
                 return
             if sharding is not None:
                 batch = jax.tree.map(
-                    lambda x: jax.make_array_from_process_local_data(
-                        sharding, x
-                    ),
+                    lambda x: jax.make_array_from_process_local_data(sharding, x),
                     batch,
                 )
             else:
@@ -161,7 +151,15 @@ class FiniteOpenPIDataLoader:
             actions = batch["actions"]
             yielded += 1
             self._iter_offset = start_batch + yielded
-            yield obs, actions
+            if "action_loss_mask" in batch or "action_valid_steps" in batch:
+                yield {
+                    "observation": obs,
+                    "actions": actions,
+                    "action_loss_mask": batch.get("action_loss_mask"),
+                    "action_valid_steps": batch.get("action_valid_steps"),
+                }
+            else:
+                yield obs, actions
 
     def _iterate_fallback(self, start_batch: int):
         yielded = 0
