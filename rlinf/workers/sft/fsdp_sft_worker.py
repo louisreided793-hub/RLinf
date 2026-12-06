@@ -64,9 +64,28 @@ class FSDPSftWorker(FSDPModelManager, Worker):
             self.data_loader = None
             self.data_iter = None
         else:
-            self.data_loader, self.data_config = self.build_dataloader(
-                self.cfg.data.train_data_paths, eval_dataset=False
+            node_local_rank = getattr(self, "_node_local_rank", -1)
+            is_multi_rank_dist = (
+                torch.distributed.is_available()
+                and torch.distributed.is_initialized()
+                and self._world_size > 1
+                and node_local_rank >= 0
             )
+            if is_multi_rank_dist:
+                if node_local_rank == 0:
+                    self.data_loader, self.data_config = self.build_dataloader(
+                        self.cfg.data.train_data_paths, eval_dataset=False
+                    )
+                torch.distributed.barrier()
+                if node_local_rank != 0:
+                    self.data_loader, self.data_config = self.build_dataloader(
+                        self.cfg.data.train_data_paths, eval_dataset=False
+                    )
+                torch.distributed.barrier()
+            else:
+                self.data_loader, self.data_config = self.build_dataloader(
+                    self.cfg.data.train_data_paths, eval_dataset=False
+                )
             self.data_iter = iter(self.data_loader)
 
         if self.cfg.data.get("val_data_paths") is not None:

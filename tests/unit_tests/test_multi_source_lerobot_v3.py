@@ -364,3 +364,61 @@ def test_mixture_norm_stats_and_hydra_dagger_config(tmp_path, monkeypatch):
     assert first_batch["actions"].shape == (2, 60, 32)
     assert first_batch["action_loss_mask"].shape == (2, 60)
     assert first_batch["action_valid_steps"].shape == (2,)
+
+
+def test_cross_world_size_data_checkpoint_resume_advances_epoch_cleanly(tmp_path):
+    """Resuming an 8-GPU data checkpoint on 16 or 24 GPUs must not raise IndexError."""
+    from types import SimpleNamespace
+    from unittest.mock import patch
+
+    from rlinf.workers.sft.fsdp_vla_sft_worker import FSDPVlaSftWorker
+
+    # Simulate an 8-GPU saved data.pt + rng.pt
+    all_states_8 = [
+        {"_rlinf_data_epoch": 2, "_rlinf_data_iter_offset": 17} for _ in range(8)
+    ]
+    all_rng_8 = [{"torch": i} for i in range(8)]
+    torch.save(all_states_8, tmp_path / "data.pt")
+    torch.save(all_rng_8, tmp_path / "rng.pt")
+
+    recorded_epochs: list[int] = []
+
+    class _DummyResumableLoader:
+        def state_dict(self):
+            return {"_rlinf_data_iter_offset": 0}
+
+        def load_state_dict(self, st):
+            raise AssertionError("Should not restore mismatched world_size offset")
+
+        def set_epoch(self, ep: int):
+            recorded_epochs.append(ep)
+
+        def __iter__(self):
+            return iter(["b0", "b1"])
+
+    dummy_worker = SimpleNamespace(
+        data_loader=_DummyResumableLoader(),
+        data_iter=None,
+        _world_size=24,
+        _rank=19,
+        _data_epoch=0,
+        _data_iter_offset=0,
+        global_step=15000,
+        cfg=SimpleNamespace(actor=SimpleNamespace(seed=42)),
+    )
+
+    seeded_vals: list[int] = []
+    with (
+        patch("torch.distributed.barrier"),
+        patch(
+            "rlinf.workers.sft.fsdp_vla_sft_worker.seed_everything",
+            side_effect=lambda s: seeded_vals.append(s),
+        ),
+    ):
+        FSDPVlaSftWorker._load_data_checkpoint(dummy_worker, str(tmp_path))
+
+    assert dummy_worker._data_epoch == 3
+    assert dummy_worker._data_iter_offset == 0
+    assert recorded_epochs == [3]
+    assert next(dummy_worker.data_iter) == "b0"
+    assert seeded_vals == [42 + 19 + 15000]

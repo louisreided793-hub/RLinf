@@ -50,6 +50,25 @@ def _video_decoder(path: Path):
     )
 
 
+def _resolve_node_local_hf_cache_dir() -> str | None:
+    """Keep Arrow memory-mapped parquet caches on node-local RAM (/dev/shm) rather than shared /vePFS."""
+    explicit = os.environ.get("RLINF_HF_PARQUET_CACHE_DIR", "").strip()
+    if explicit:
+        Path(explicit).mkdir(parents=True, exist_ok=True)
+        return explicit
+    env_cache = os.environ.get("HF_DATASETS_CACHE", "").strip()
+    if env_cache and not env_cache.startswith("/vePFS"):
+        Path(env_cache).mkdir(parents=True, exist_ok=True)
+        return env_cache
+    shm_root = Path("/dev/shm")
+    if shm_root.is_dir() and os.access(shm_root, os.W_OK):
+        uid = os.getuid() if hasattr(os, "getuid") else 0
+        local_dir = shm_root / f"rlinf_hf_parquet_uid{uid}"
+        local_dir.mkdir(parents=True, exist_ok=True)
+        return str(local_dir)
+    return None
+
+
 def _resolve_max_task_index(cfg: Any) -> int | None:
     cfg_val = OmegaConf.select(
         cfg, "actor.model.openpi_data.max_task_index", default=None
@@ -135,6 +154,7 @@ class TianjiV3Dataset:
         self.rows = Dataset.from_parquet(
             list(dict.fromkeys(files)),
             columns=[self.state_key, self.action_key, "timestamp", "task_index"],
+            cache_dir=_resolve_node_local_hf_cache_dir(),
         ).with_format("arrow")
         if len(self.rows) != start or start != info["total_frames"]:
             raise ValueError(

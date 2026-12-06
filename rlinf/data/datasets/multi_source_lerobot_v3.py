@@ -38,7 +38,6 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
-import pandas as pd
 import pyarrow as pa
 import pyarrow.compute as pc
 import pyarrow.parquet as pq
@@ -59,22 +58,63 @@ CONTROL_SOURCE_INJECTED_MISTAKE: int = 4
 EXPERT_SOURCES: tuple[int, ...] = (0, 2, 3)
 
 
+def _resolve_node_local_hf_cache_dir() -> str | None:
+    """Keep Arrow memory-mapped parquet caches on node-local RAM (/dev/shm) rather than shared /vePFS."""
+    explicit = os.environ.get("RLINF_HF_PARQUET_CACHE_DIR", "").strip()
+    if explicit:
+        Path(explicit).mkdir(parents=True, exist_ok=True)
+        return explicit
+    env_cache = os.environ.get("HF_DATASETS_CACHE", "").strip()
+    if env_cache and not env_cache.startswith("/vePFS"):
+        Path(env_cache).mkdir(parents=True, exist_ok=True)
+        return env_cache
+    shm_root = Path("/dev/shm")
+    if shm_root.is_dir() and os.access(shm_root, os.W_OK):
+        uid = os.getuid() if hasattr(os, "getuid") else 0
+        local_dir = shm_root / f"rlinf_hf_parquet_uid{uid}"
+        local_dir.mkdir(parents=True, exist_ok=True)
+        return str(local_dir)
+    return None
+
+
 def _read_tasks_map(tasks_parquet_path: Path) -> dict[int, str]:
     """Read ``task_index -> prompt`` supporting both column and index layouts in ``tasks.parquet``."""
     tbl = pq.read_table(tasks_parquet_path)
-    if "task" in tbl.column_names and "task_index" in tbl.column_names:
-        return {
-            int(ti): str(txt)
-            for ti, txt in zip(tbl["task_index"].to_pylist(), tbl["task"].to_pylist())
-        }
-    df = pd.read_parquet(tasks_parquet_path)
-    if "task" in df.columns and "task_index" in df.columns:
-        return {int(ti): str(txt) for ti, txt in zip(df["task_index"], df["task"])}
-    if "task_index" in df.columns:
-        return {int(idx): str(text) for text, idx in df["task_index"].items()}
+    names = list(tbl.column_names)
+    if "task_index" in names:
+        txt_col = None
+        for cand in ("task", "__index_level_0__"):
+            if cand in names:
+                txt_col = cand
+                break
+        if txt_col is None:
+            others = [c for c in names if c != "task_index"]
+            if len(others) == 1:
+                txt_col = others[0]
+        if txt_col is not None:
+            return {
+                int(ti): str(txt)
+                for ti, txt in zip(
+                    tbl["task_index"].to_pylist(), tbl[txt_col].to_pylist()
+                )
+            }
     raise ValueError(
-        f"Unrecognized tasks.parquet schema under {tasks_parquet_path}: {tbl.column_names}"
+        f"Unrecognized tasks.parquet schema under {tasks_parquet_path}: {names}"
     )
+
+
+class _ArrowRowsFallback:
+    """Pure-PyArrow fallback matching ``datasets.Dataset.with_format('arrow')`` slice & ``.data`` API."""
+
+    def __init__(self, table: pa.Table):
+        self.data = table
+
+    def __len__(self) -> int:
+        return len(self.data)
+
+    def __getitem__(self, s: slice) -> pa.Table:
+        start, stop, _ = s.indices(len(self.data))
+        return self.data.slice(start, max(0, stop - start))
 
 
 class OpenPiRunningStats:
@@ -427,8 +467,6 @@ class _SingleV3ShardDataset(Dataset[dict[str, Any]]):
         max_task_index: int | None = None,
         decode_videos: bool = True,
     ):
-        from datasets import Dataset as HFDataset
-
         self.root = Path(root).expanduser().resolve()
         self.require_expert_only = bool(require_expert_only)
         self.reject_mistake_source = bool(reject_mistake_source)
@@ -562,9 +600,20 @@ class _SingleV3ShardDataset(Dataset[dict[str, Any]]):
         if self.has_frame_source:
             read_cols.append("frame_source")
 
-        self.rows = HFDataset.from_parquet(unique_files, columns=read_cols).with_format(
-            "arrow"
-        )
+        try:
+            from datasets import Dataset as HFDataset
+
+            self.rows: Any = HFDataset.from_parquet(
+                unique_files,
+                columns=read_cols,
+                cache_dir=_resolve_node_local_hf_cache_dir(),
+            ).with_format("arrow")
+        except ImportError:
+            self.rows = _ArrowRowsFallback(
+                pa.concat_tables(
+                    [pq.read_table(f, columns=read_cols) for f in unique_files]
+                )
+            )
         total_expected = int(info.get("total_frames", start))
         if len(self.rows) != start or start != total_expected:
             raise ValueError(
@@ -653,13 +702,61 @@ class _SingleV3ShardDataset(Dataset[dict[str, Any]]):
     def _decode_frame(
         self, mp4_path: Path, from_ts: float, rel_ts: float
     ) -> np.ndarray:
-        from rlinf.data.datasets.openpi import tianji_sft_data_loader as tianji_loader
-
-        decoder = tianji_loader._video_decoder(mp4_path)
         time_in_file = float(from_ts) + float(rel_ts)
-        frame_idx = round(time_in_file * decoder.metadata.average_fps)
-        arr = decoder[frame_idx]
-        return arr.numpy() if hasattr(arr, "numpy") else np.asarray(arr)
+        try:
+            from rlinf.data.datasets.openpi import (
+                tianji_sft_data_loader as tianji_loader,
+            )
+
+            decoder = tianji_loader._video_decoder(mp4_path)
+            frame_idx = round(time_in_file * decoder.metadata.average_fps)
+            arr = decoder[frame_idx]
+            return arr.numpy() if hasattr(arr, "numpy") else np.asarray(arr)
+        except ImportError:
+            import av
+
+            pid = os.getpid()
+            if self._pid != pid:
+                self._av_cache.clear()
+                self._pid = pid
+            container = self._av_cache.get(mp4_path)
+            if container is not None:
+                self._av_cache.move_to_end(mp4_path)
+            else:
+                container = av.open(str(mp4_path))
+                self._av_cache[mp4_path] = container
+                while len(self._av_cache) > 12:
+                    _, old_c = self._av_cache.popitem(last=False)
+                    old_c.close()
+            stream = container.streams.video[0]
+            tb = (
+                float(stream.time_base)
+                if stream.time_base is not None
+                else (1.0 / self.fps)
+            )
+            target_idx = max(0, int(round(time_in_file * self.fps)))
+            seek_pts = max(
+                0,
+                int(max(0.0, time_in_file - 0.5 / self.fps) // max(tb, 1e-9)),
+            )
+            container.seek(seek_pts, backward=True, any_frame=False, stream=stream)
+            last = None
+            for frame in container.decode(stream):
+                last = frame
+                cur = (
+                    int(round(float(frame.pts * stream.time_base) * self.fps))
+                    if frame.pts is not None and stream.time_base is not None
+                    else target_idx
+                )
+                if cur >= target_idx:
+                    break
+            if last is None:
+                container.seek(0, backward=True, any_frame=False, stream=stream)
+                for frame in container.decode(stream):
+                    last = frame
+                    break
+            assert last is not None
+            return last.to_ndarray(format="rgb24")
 
     def __getitem__(self, index: int) -> dict[str, Any]:
         if not 0 <= index < len(self):

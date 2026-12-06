@@ -187,34 +187,58 @@ class FSDPVlaSftWorker(FSDPSftWorker):
             return
 
         all_states = torch.load(data_path, weights_only=False)
-        state = dict(all_states[self._rank])
-        self._data_epoch = int(state.pop("_rlinf_data_epoch", 0))
-        iter_offset = int(state.pop("_rlinf_data_iter_offset", 0))
-        self._data_iter_offset = iter_offset
-        forward_set_epoch(self.data_loader, self._data_epoch)
-
-        if is_stateful:
-            self.data_loader.load_state_dict(state)
+        if len(all_states) != self._world_size:
+            saved_epoch = (
+                int(all_states[0].get("_rlinf_data_epoch", 0))
+                if len(all_states) > 0 and isinstance(all_states[0], dict)
+                else 0
+            )
+            if self._rank == 0:
+                logging.warning(
+                    "Data checkpoint world_size=%d differs from current world_size=%d; "
+                    "advancing to fresh shuffled epoch %d instead of restoring per-rank offsets.",
+                    len(all_states),
+                    self._world_size,
+                    saved_epoch + 1,
+                )
+            self._data_epoch = saved_epoch + 1
+            self._data_iter_offset = 0
+            forward_set_epoch(self.data_loader, self._data_epoch)
             self.data_iter = iter(self.data_loader)
         else:
-            if hasattr(self.data_loader, "load_state_dict"):
-                self.data_loader.load_state_dict(
-                    {"_rlinf_data_iter_offset": iter_offset, **state}
-                )
+            state = dict(all_states[self._rank])
+            self._data_epoch = int(state.pop("_rlinf_data_epoch", 0))
+            iter_offset = int(state.pop("_rlinf_data_iter_offset", 0))
+            self._data_iter_offset = iter_offset
+            forward_set_epoch(self.data_loader, self._data_epoch)
+
+            if is_stateful:
+                self.data_loader.load_state_dict(state)
+                self.data_iter = iter(self.data_loader)
             else:
-                openpi_loader = getattr(self.data_loader, "_data_loader", None)
-                torch_loader = getattr(openpi_loader, "_data_loader", None) or getattr(
-                    openpi_loader, "torch_loader", None
-                )
-                sampler = getattr(torch_loader, "sampler", None)
-                if sampler is not None and hasattr(sampler, "set_start_batch"):
-                    sampler.set_start_batch(iter_offset, torch_loader.batch_size)
-            self.data_iter = iter(self.data_loader)
+                if hasattr(self.data_loader, "load_state_dict"):
+                    self.data_loader.load_state_dict(
+                        {"_rlinf_data_iter_offset": iter_offset, **state}
+                    )
+                else:
+                    openpi_loader = getattr(self.data_loader, "_data_loader", None)
+                    torch_loader = getattr(
+                        openpi_loader, "_data_loader", None
+                    ) or getattr(openpi_loader, "torch_loader", None)
+                    sampler = getattr(torch_loader, "sampler", None)
+                    if sampler is not None and hasattr(sampler, "set_start_batch"):
+                        sampler.set_start_batch(iter_offset, torch_loader.batch_size)
+                self.data_iter = iter(self.data_loader)
 
         rng_path = os.path.join(load_path, "rng.pt")
         if os.path.exists(rng_path):
             all_rng_states = torch.load(rng_path, weights_only=False)
-            set_rng_state(all_rng_states[self._rank])
+            if len(all_rng_states) == self._world_size:
+                set_rng_state(all_rng_states[self._rank])
+            else:
+                seed_everything(
+                    int(self.cfg.actor.seed) + self._rank + int(self.global_step)
+                )
 
         torch.distributed.barrier()
 
