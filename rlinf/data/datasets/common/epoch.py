@@ -15,9 +15,42 @@
 from typing import Any
 
 
+def _iter_wrapped_dataloaders(data_loader: Any):
+    """Yield ``data_loader`` and any nested OpenPI / PyTorch loader wrappers."""
+    seen: set[int] = set()
+    stack = [data_loader]
+    while stack:
+        current = stack.pop()
+        if current is None or id(current) in seen:
+            continue
+        seen.add(id(current))
+        yield current
+        for attr in ("torch_loader", "_data_loader"):
+            inner = getattr(current, attr, None)
+            if inner is not None and id(inner) not in seen:
+                stack.append(inner)
+
+
+def _forward_dataset_set_epoch(dataset: Any, epoch: int) -> None:
+    seen: set[int] = set()
+    current = dataset
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        if hasattr(current, "set_epoch"):
+            current.set_epoch(epoch)
+        current = getattr(current, "_dataset", None) or getattr(
+            current, "dataset", None
+        )
+
+
 def forward_set_epoch(data_loader: Any, epoch: int) -> None:
-    """Forward ``set_epoch`` to the wrapped sampler and dataset when present."""
-    if hasattr(data_loader, "sampler") and hasattr(data_loader.sampler, "set_epoch"):
-        data_loader.sampler.set_epoch(epoch)
-    if hasattr(data_loader, "dataset") and hasattr(data_loader.dataset, "set_epoch"):
-        data_loader.dataset.set_epoch(epoch)
+    """Forward ``set_epoch`` to the wrapped loader, sampler, and dataset when present."""
+    for loader in _iter_wrapped_dataloaders(data_loader):
+        if hasattr(loader, "set_epoch"):
+            loader.set_epoch(epoch)
+        sampler = getattr(loader, "sampler", None)
+        if sampler is not None and hasattr(sampler, "set_epoch"):
+            sampler.set_epoch(epoch)
+        dataset = getattr(loader, "dataset", None)
+        if dataset is not None:
+            _forward_dataset_set_epoch(dataset, epoch)

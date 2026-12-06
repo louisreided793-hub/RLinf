@@ -17,15 +17,158 @@
 from __future__ import annotations
 
 import dataclasses
+from collections.abc import Mapping
 from typing import Any
 
 from omegaconf import OmegaConf
+from torch.utils.data.distributed import DistributedSampler
 
 from rlinf.data.storage.lerobot import resolve_lerobot_repo_id
 from rlinf.models.embodiment.openpi.transforms.pipeline import (
     norm_stats_path_from_data_kwargs,
     select_openpi_norm_stats,
 )
+
+
+def _unwrap_torch_dataloader(openpi_loader: Any) -> Any:
+    if openpi_loader is None:
+        return None
+    return getattr(openpi_loader, "_data_loader", None) or getattr(
+        openpi_loader, "torch_loader", None
+    )
+
+
+class EpochOffsetDistributedSampler(DistributedSampler):
+    """``DistributedSampler`` with O(1) index-space fast-forwarding for mid-epoch resume."""
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self._start_index = 0
+
+    def set_epoch(self, epoch: int) -> None:
+        super().set_epoch(epoch)
+        self._start_index = 0
+
+    def set_start_batch(self, batch_offset: int, batch_size: int | None = None) -> None:
+        if batch_offset < 0:
+            raise ValueError(f"batch_offset must be non-negative, got {batch_offset}")
+        step = max(1, int(batch_size or 1))
+        self._start_index = int(batch_offset) * step
+
+    def __iter__(self):
+        indices = list(super().__iter__())
+        start = self._start_index
+        self._start_index = 0
+        return iter(indices[start:])
+
+
+class FiniteOpenPIDataLoader:
+    """Single-epoch, checkpoint-resumable wrapper around OpenPI's ``DataLoaderImpl``.
+
+    OpenPI's ``TorchDataLoader.__iter__`` loops forever with ``while True:`` when
+    ``num_batches=None``, preventing ``FSDPSftWorker.run_training`` from seeing
+    ``StopIteration`` and advancing ``DistributedSampler.set_epoch``. This wrapper
+    yields exactly one finite pass through the inner PyTorch ``DataLoader`` per
+    ``iter()`` call while preserving ``_data_loader`` and ``data_config()``
+    compatibility with ``is_official_openpi_sft_dataloader`` and
+    ``get_official_openpi_sft_num_batches``.
+    """
+
+    def __init__(self, openpi_data_loader: Any) -> None:
+        self._openpi_loader = openpi_data_loader
+        self._data_loader = openpi_data_loader._data_loader
+        self._data_config = openpi_data_loader.data_config()
+        self._iter_offset = 0
+        self._pending_start_batch = 0
+
+    def data_config(self) -> Any:
+        return self._data_config
+
+    def __len__(self) -> int:
+        return get_official_openpi_sft_num_batches(self)
+
+    def set_epoch(self, epoch: int) -> None:
+        del epoch
+        self._pending_start_batch = 0
+        self._iter_offset = 0
+
+    def set_start_batch(self, batch_offset: int) -> None:
+        if batch_offset < 0:
+            raise ValueError(f"batch_offset must be non-negative, got {batch_offset}")
+        self._pending_start_batch = int(batch_offset)
+        self._iter_offset = int(batch_offset)
+
+    def state_dict(self) -> dict[str, Any]:
+        return {"_rlinf_data_iter_offset": self._iter_offset}
+
+    def load_state_dict(self, state: Mapping[str, Any]) -> None:
+        offset = int(state.get("_rlinf_data_iter_offset", state.get("iter_offset", 0)))
+        self.set_start_batch(offset)
+
+    def __iter__(self):
+        torch_loader = _unwrap_torch_dataloader(self._data_loader)
+        start_batch = self._pending_start_batch
+        self._pending_start_batch = 0
+        self._iter_offset = start_batch
+        if torch_loader is None:
+            return self._iterate_fallback(start_batch)
+
+        sampler = getattr(torch_loader, "sampler", None)
+        if sampler is not None and hasattr(sampler, "set_start_batch"):
+            sampler.set_start_batch(start_batch, torch_loader.batch_size)
+            skip_batches = 0
+        else:
+            skip_batches = start_batch
+        raw_iter = iter(torch_loader)
+        return self._iterate_torch_batches(raw_iter, start_batch, skip_batches)
+
+    def _iterate_torch_batches(
+        self, raw_iter: Any, start_batch: int, skip_batches: int
+    ):
+        import jax
+        import torch
+        from openpi.models import model as _model
+
+        sharding = getattr(self._data_loader, "_sharding", None)
+        num_batches_cap = getattr(self._data_loader, "_num_batches", None)
+        yielded = 0
+        for batch_idx, batch in enumerate(raw_iter):
+            if batch_idx < skip_batches:
+                continue
+            if (
+                num_batches_cap is not None
+                and (start_batch + yielded) >= num_batches_cap
+            ):
+                return
+            if sharding is not None:
+                batch = jax.tree.map(
+                    lambda x: jax.make_array_from_process_local_data(sharding, x),
+                    batch,
+                )
+            else:
+                batch = jax.tree.map(torch.as_tensor, batch)
+            obs = _model.Observation.from_dict(batch)
+            actions = batch["actions"]
+            yielded += 1
+            self._iter_offset = start_batch + yielded
+            if "action_loss_mask" in batch or "action_valid_steps" in batch:
+                yield {
+                    "observation": obs,
+                    "actions": actions,
+                    "action_loss_mask": batch.get("action_loss_mask"),
+                    "action_valid_steps": batch.get("action_valid_steps"),
+                }
+            else:
+                yield obs, actions
+
+    def _iterate_fallback(self, start_batch: int):
+        yielded = 0
+        for batch_idx, item in enumerate(self._openpi_loader):
+            if batch_idx < start_batch:
+                continue
+            yielded += 1
+            self._iter_offset = start_batch + yielded
+            yield item
 
 
 def build_official_openpi_sft_dataloader(
@@ -43,6 +186,8 @@ def build_official_openpi_sft_dataloader(
     data_loader = openpi_data_loader.create_data_loader(
         config, framework="pytorch", shuffle=not eval_dataset
     )
+    if _unwrap_torch_dataloader(getattr(data_loader, "_data_loader", None)) is not None:
+        data_loader = FiniteOpenPIDataLoader(data_loader)
     return data_loader, data_loader.data_config()
 
 
@@ -95,9 +240,7 @@ def build_official_openpi_sft_config(
 def get_official_openpi_sft_num_batches(data_loader: Any) -> int:
     """Return the inner PyTorch ``DataLoader`` length used by OpenPI."""
     openpi_loader = getattr(data_loader, "_data_loader", None)
-    torch_loader = getattr(openpi_loader, "_data_loader", None) or getattr(
-        openpi_loader, "torch_loader", None
-    )
+    torch_loader = _unwrap_torch_dataloader(openpi_loader)
     if torch_loader is None:
         raise TypeError(
             "OpenPI dataloader does not expose an inner torch DataLoader; "
