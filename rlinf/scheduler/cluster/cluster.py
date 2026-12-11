@@ -487,6 +487,22 @@ class Cluster:
         Ray kills the raylet when a starting node misses its fixed 15s dashboard
         agent deadline, which a loaded machine can hit.
         """
+        if "_temp_dir" not in ray_init_kwargs:
+            ray_tmp = os.environ.get("RAY_TEMP_DIR", "").strip()
+            if not ray_tmp:
+                try:
+                    if (
+                        shutil.disk_usage("/").total < 100 * (1 << 30)
+                        and Path("/dev/shm").is_dir()
+                        and os.access("/dev/shm", os.W_OK)
+                        and shutil.disk_usage("/dev/shm").free >= 16 * (1 << 30)
+                    ):
+                        ray_tmp = "/dev/shm/gary_h100/ray"
+                except OSError:
+                    pass
+            if ray_tmp:
+                Path(ray_tmp).mkdir(parents=True, exist_ok=True)
+                ray_init_kwargs = {**ray_init_kwargs, "_temp_dir": ray_tmp}
         try:
             ray.init(**ray_init_kwargs)
         except Exception as first_failure:

@@ -16,6 +16,11 @@
 #   bash scripts/train_h100_multinode.sh --nodes 3 \
 #     --data /vePFS/gary/data/toy_car_all4_sub18_stage1_s_order_960_lerobot_v30/pi05_subtask_v30
 
+#   # 3-node 24-GPU SFT on Stage-1 v2 1,200-episode fine30 dataset (200k steps, weighted_frame_indices.npy):
+#   TIANJI_VIDEO_DECODER_CACHE_SIZE=3600 bash scripts/train_h100_multinode.sh --nodes 3 \
+#     --config tianji_stage1_v2_fine30_200k_sft_openpi_pi05 \
+#     --data /vePFS/gary/data/toy_car_all4_stage1_v2_1200_lerobot_v30/pi05_subtask_fine30_v30
+
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -27,12 +32,15 @@ DATA_PATH="${TIANJI_SFT_DATA_PATH:-}"
 NORM_STATS_PATH="${TIANJI_SFT_NORM_STATS_PATH:-}"
 PRETRAINED_MODEL=""
 RUN_DIR=""
-MAX_STEPS="60000"
-SAVE_INTERVAL="15000"
+# Leave schedule/LR overrides empty unless explicitly passed on CLI so Hydra inherits the
+# selected YAML's native values (e.g. 200k/25k/3.0e-5/2000 in tianji_stage1_v2_fine30_200k_sft_openpi_pi05).
+MAX_STEPS=""
+SAVE_INTERVAL=""
 MICRO_BATCH_SIZE="8"
 GLOBAL_BATCH_SIZE=""
-LR="2.5e-5"
-WARMUP_STEPS="1000"
+LR=""
+MIN_LR=""
+WARMUP_STEPS=""
 HEAD_IP_OVERRIDE=""
 EXTRA_HYDRA_ARGS=()
 
@@ -44,16 +52,17 @@ Usage:
 Options:
   -n, --nodes, --num-nodes <N>  Number of 8xH100 nodes in Ray cluster: 1 (8g), 2 (16g), or 3 (24g) (default: ${NUM_NODES})
   --config <NAME>               Hydra config under examples/sft/config (default: ${CONFIG_NAME})
-  --data <DIR>                  LeRobot v3.0 dataset directory (e.g. .../pi05_subtask_v30)
+  --data <DIR>                  LeRobot v3.0 dataset directory (e.g. .../pi05_subtask_fine30_v30)
   --norm-stats <JSON>           Explicit norm_stats.json (default: auto-detected under <DIR>/norm_stats.json)
   --pretrained <DIR>            Base checkpoint path (default: \$TIANJI_PI05_BASE_PATH = /vePFS/gary/checkpoints/pi05_base_openpi)
   --head-ip <IP>                Ray head IP override (default: \$HEAD_IP or current node IP)
   --mbs <N>                     Per-GPU micro_batch_size (default: ${MICRO_BATCH_SIZE})
   --gbs <N>                     Global batch size (default: auto -> 128 for 1n/2n, 192 for 3n)
-  --lr <FLOAT>                  Peak learning rate (default: ${LR})
-  --warmup-steps <N>            LR warmup steps (default: ${WARMUP_STEPS})
-  --max-steps <N>               Total training steps (default: ${MAX_STEPS})
-  --save-interval <N>           Checkpoint save interval (default: ${SAVE_INTERVAL})
+  --lr <FLOAT>                  Override peak learning rate (default: inherit from --config YAML)
+  --min-lr <FLOAT>              Override cosine floor learning rate (default: inherit from --config YAML)
+  --warmup-steps <N>            Override LR warmup steps (default: inherit from --config YAML)
+  --max-steps <N>               Override total training steps (default: inherit from --config YAML)
+  --save-interval <N>           Override checkpoint save interval (default: inherit from --config YAML)
   --run-dir <DIR>               Output run directory (default: /vePFS/gary/runs/<timestamp>-<N>n<G>g-<config>)
   -h, --help                    Show this help message
 EOF
@@ -62,7 +71,7 @@ EOF
 while [[ $# -gt 0 ]]; do
     case "$1" in
         -n|--nodes|--num-nodes) NUM_NODES="$2"; shift 2 ;;
-        --config|--config-name) CONFIG_NAME="$2"; shift 2 ;;
+        --config|--config-name) CONFIG_NAME="${2%.yaml}"; shift 2 ;;
         --data) DATA_PATH="$2"; shift 2 ;;
         --norm-stats) NORM_STATS_PATH="$2"; shift 2 ;;
         --pretrained) PRETRAINED_MODEL="$2"; shift 2 ;;
@@ -70,6 +79,7 @@ while [[ $# -gt 0 ]]; do
         --mbs|--micro-batch-size) MICRO_BATCH_SIZE="$2"; shift 2 ;;
         --gbs|--global-batch-size) GLOBAL_BATCH_SIZE="$2"; shift 2 ;;
         --lr) LR="$2"; shift 2 ;;
+        --min-lr) MIN_LR="$2"; shift 2 ;;
         --warmup-steps) WARMUP_STEPS="$2"; shift 2 ;;
         --max-steps) MAX_STEPS="$2"; shift 2 ;;
         --save-interval) SAVE_INTERVAL="$2"; shift 2 ;;
@@ -83,7 +93,7 @@ done
 if [[ -n "${HEAD_IP_OVERRIDE}" ]]; then
     export HEAD_IP="${HEAD_IP_OVERRIDE}"
 else
-    export HEAD_IP="${HEAD_IP:-$(hostname -I | awk '{print $1}')}"
+    export HEAD_IP="${HEAD_IP:-$({ hostname -I 2>/dev/null || echo "127.0.0.1"; } | awk '{print $1}')}"
 fi
 
 # shellcheck disable=SC1091
@@ -135,6 +145,31 @@ export TIANJI_SFT_DATA_PATH="${DATA_PATH}"
 export TIANJI_SFT_NORM_STATS_PATH="${NORM_STATS_PATH}"
 export TIANJI_RUN_DIR="${RUN_DIR}"
 
+HYDRA_OVERRIDES=(
+    "cluster.num_nodes=${NUM_NODES}"
+    "data.train_data_paths=${DATA_PATH}"
+    "actor.model.openpi_data.norm_stats_path=${NORM_STATS_PATH}"
+    "actor.model.model_path=${TIANJI_PI05_BASE_PATH}"
+    "actor.micro_batch_size=${MICRO_BATCH_SIZE}"
+    "actor.global_batch_size=${GLOBAL_BATCH_SIZE}"
+    "runner.logger.log_path=${RUN_DIR}"
+)
+if [[ -n "${LR}" ]]; then
+    HYDRA_OVERRIDES+=("actor.optim.lr=${LR}")
+fi
+if [[ -n "${MIN_LR}" ]]; then
+    HYDRA_OVERRIDES+=("actor.optim.min_lr=${MIN_LR}")
+fi
+if [[ -n "${WARMUP_STEPS}" ]]; then
+    HYDRA_OVERRIDES+=("actor.optim.lr_warmup_steps=${WARMUP_STEPS}")
+fi
+if [[ -n "${MAX_STEPS}" ]]; then
+    HYDRA_OVERRIDES+=("runner.max_steps=${MAX_STEPS}")
+fi
+if [[ -n "${SAVE_INTERVAL}" ]]; then
+    HYDRA_OVERRIDES+=("runner.save_interval=${SAVE_INTERVAL}")
+fi
+
 echo "============================================================"
 echo "RLinf Multi-Node H100 VLA SFT (${NUM_NODES} node(s) / ${WORLD_SIZE} GPUs)"
 echo "  RAY_ADDRESS  : ${RAY_ADDRESS}"
@@ -143,6 +178,9 @@ echo "  Dataset      : ${DATA_PATH}"
 echo "  NormStats    : ${NORM_STATS_PATH}"
 echo "  Base Model   : ${TIANJI_PI05_BASE_PATH}"
 echo "  Batch Size   : mbs=${MICRO_BATCH_SIZE}, gbs=${GLOBAL_BATCH_SIZE} (grad_accum=$(( GLOBAL_BATCH_SIZE / (WORLD_SIZE * MICRO_BATCH_SIZE) )))"
+echo "  Schedule/LR  : max_steps=${MAX_STEPS:-<yaml>}, save_interval=${SAVE_INTERVAL:-<yaml>}, lr=${LR:-<yaml>}, warmup=${WARMUP_STEPS:-<yaml>}"
+echo "  Weighted Idx : TIANJI_USE_WEIGHTED_INDICES=${TIANJI_USE_WEIGHTED_INDICES:-auto} | TIANJI_VIDEO_DECODER_CACHE_SIZE=${TIANJI_VIDEO_DECODER_CACHE_SIZE:-64}"
+echo "  Scratch Dirs : TMPDIR=${TMPDIR:-/tmp} | HF_DATASETS_CACHE=${HF_DATASETS_CACHE:-default} | RAY_TEMP_DIR=${RAY_TEMP_DIR:-default}"
 echo "  Run Dir      : ${RUN_DIR}"
 echo "============================================================"
 
@@ -151,17 +189,7 @@ set +e
 python "${RLINF_ROOT}/examples/sft/train_vla_sft.py" \
     --config-path "${RLINF_ROOT}/examples/sft/config" \
     --config-name "${CONFIG_NAME}" \
-    "cluster.num_nodes=${NUM_NODES}" \
-    "data.train_data_paths=${DATA_PATH}" \
-    "actor.model.openpi_data.norm_stats_path=${NORM_STATS_PATH}" \
-    "actor.model.model_path=${TIANJI_PI05_BASE_PATH}" \
-    "actor.micro_batch_size=${MICRO_BATCH_SIZE}" \
-    "actor.global_batch_size=${GLOBAL_BATCH_SIZE}" \
-    "actor.optim.lr=${LR}" \
-    "actor.optim.lr_warmup_steps=${WARMUP_STEPS}" \
-    "runner.max_steps=${MAX_STEPS}" \
-    "runner.save_interval=${SAVE_INTERVAL}" \
-    "runner.logger.log_path=${RUN_DIR}" \
+    "${HYDRA_OVERRIDES[@]}" \
     "${EXTRA_HYDRA_ARGS[@]}" \
     2>&1 | tee "${RUN_DIR}/run_embodiment.log"
 rc=${PIPESTATUS[0]}

@@ -31,6 +31,8 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import shutil
+import tempfile
 from bisect import bisect_right
 from collections import OrderedDict
 from collections.abc import Callable, Mapping, Sequence
@@ -57,21 +59,183 @@ CONTROL_SOURCE_HIL_TAKEOVER: int = 3
 CONTROL_SOURCE_INJECTED_MISTAKE: int = 4
 EXPERT_SOURCES: tuple[int, ...] = (0, 2, 3)
 
+WEIGHTED_FRAME_INDICES_RELPATH: Path = Path("meta") / "weighted_frame_indices.npy"
+
+
+def _resolve_use_weighted_frame_indices(
+    use_weighted_frame_indices: bool | None,
+    dataset_root: Path,
+) -> bool:
+    """Resolve whether ``<dataset_root>/meta/weighted_frame_indices.npy`` should be loaded.
+
+    When ``use_weighted_frame_indices`` is ``None``, checks
+    ``os.environ.get("TIANJI_USE_WEIGHTED_INDICES", "auto")``:
+      * ``"0" | "false" | "no" | "off"`` -> disabled (``False``)
+      * ``"1" | "true" | "yes" | "on"`` -> require/enable (``True``)
+      * ``"auto"`` (default) -> enable automatically iff ``meta/weighted_frame_indices.npy`` exists
+    """
+    w_path = dataset_root / WEIGHTED_FRAME_INDICES_RELPATH
+    if use_weighted_frame_indices is not None:
+        enabled = bool(use_weighted_frame_indices)
+        if enabled and not w_path.is_file():
+            raise FileNotFoundError(
+                f"use_weighted_frame_indices=True requires {w_path}, which does not exist"
+            )
+        return enabled
+
+    env_val = os.environ.get("TIANJI_USE_WEIGHTED_INDICES", "auto").strip().lower()
+    if env_val in ("0", "false", "no", "off"):
+        return False
+    if env_val in ("1", "true", "yes", "on"):
+        if not w_path.is_file():
+            raise FileNotFoundError(
+                f"TIANJI_USE_WEIGHTED_INDICES={env_val!r} requires {w_path}, which does not exist"
+            )
+        return True
+    if env_val in ("", "auto"):
+        return w_path.is_file()
+    raise ValueError(
+        f"Invalid TIANJI_USE_WEIGHTED_INDICES={env_val!r}; "
+        "expected 'auto', '1'/'true'/'yes'/'on', or '0'/'false'/'no'/'off'"
+    )
+
+
+def _resolve_video_decoder_cache_size(default: int = 64, minimum: int = 12) -> int:
+    """Resolve per-worker PyAV container LRU limit from ``TIANJI_VIDEO_DECODER_CACHE_SIZE``.
+
+    On Johor H100 nodes (6 workers/GPU x 8 GPUs = 48 workers/node with 1.8 TiB RAM), setting
+    ``TIANJI_VIDEO_DECODER_CACHE_SIZE=256..3600`` avoids ``/vePFS`` MP4 re-open thrashing.
+    """
+    raw = os.environ.get("TIANJI_VIDEO_DECODER_CACHE_SIZE", "64").strip()
+    if not raw:
+        return max(minimum, int(default))
+    return max(minimum, int(raw))
+
+
+SMALL_ROOTFS_THRESHOLD_BYTES: int = 100 * (1 << 30)  # 100 GiB (H100 /dev/vdb overlay is ~59 GiB)
+MIN_SHM_FREE_BYTES: int = 16 * (1 << 30)  # 16 GiB minimum free /dev/shm to host caches
+
+
+def _existing_ancestor(path: str | Path) -> Path:
+    cur = Path(path).expanduser()
+    if not cur.is_absolute():
+        cur = (Path.cwd() / cur).resolve()
+    while cur != cur.parent:
+        try:
+            if cur.exists():
+                break
+        except OSError:
+            pass
+        cur = cur.parent
+    return cur
+
+
+def _is_small_overlay_filesystem(
+    path: str | Path,
+    *,
+    threshold_bytes: int = SMALL_ROOTFS_THRESHOLD_BYTES,
+) -> bool:
+    """Return True when ``path`` resides on a small (<100 GiB) container root overlay such as 59 GiB ``/dev/vdb``."""
+    try:
+        probe = _existing_ancestor(path)
+        if str(probe).startswith(("/dev/shm", "/vePFS")):
+            return False
+        usage = shutil.disk_usage(probe)
+        return int(usage.total) < int(threshold_bytes)
+    except OSError:
+        return False
+
+
+def _usable_shm_root(min_free_bytes: int = MIN_SHM_FREE_BYTES) -> Path | None:
+    shm = Path("/dev/shm")
+    try:
+        if shm.is_dir() and os.access(shm, os.W_OK):
+            if int(shutil.disk_usage(shm).free) >= int(min_free_bytes):
+                return shm
+    except OSError:
+        pass
+    return None
+
+
+def ensure_off_small_rootfs_env(shm_namespace: str = "gary_h100") -> dict[str, str]:
+    """Redirect mutable cache/temp env vars off small (<100 GiB) container root disks onto ``/dev/shm`` / ``/vePFS``.
+
+    Safe no-op on standard workstations whose ``/`` exceeds 100 GiB or when ``/dev/shm`` lacks space.
+    """
+    applied: dict[str, str] = {}
+    if not _is_small_overlay_filesystem("/"):
+        return applied
+    shm = _usable_shm_root()
+    if shm is None:
+        return applied
+
+    shm_base = shm / shm_namespace
+    vepfs_cache = Path("/vePFS/gary/.cache") if Path("/vePFS/gary").is_dir() else None
+
+    persistent_defaults = {
+        "OPENPI_DATA_HOME": str(vepfs_cache / "openpi") if vepfs_cache else str(shm_base / "openpi"),
+        "HF_HOME": str(vepfs_cache / "huggingface") if vepfs_cache else str(shm_base / "huggingface"),
+        "PIP_CACHE_DIR": str(vepfs_cache / "pip") if vepfs_cache else str(shm_base / "pip"),
+    }
+    for key, target in persistent_defaults.items():
+        cur = os.environ.get(key, "").strip()
+        if not cur or _is_small_overlay_filesystem(cur):
+            Path(target).mkdir(parents=True, exist_ok=True)
+            os.environ[key] = target
+            applied[key] = target
+
+    shm_defaults = {
+        "TMPDIR": str(shm_base / "tmp"),
+        "XDG_CACHE_HOME": str(shm_base / "xdg_cache"),
+        "HF_DATASETS_CACHE": str(shm_base / "hf_datasets"),
+        "RLINF_HF_PARQUET_CACHE_DIR": str(shm_base / "hf_datasets"),
+        "TORCH_HOME": str(shm_base / "torch"),
+        "TRITON_CACHE_DIR": str(shm_base / "triton"),
+        "TORCHINDUCTOR_CACHE_DIR": str(shm_base / "inductor"),
+        "JAX_COMPILATION_CACHE_DIR": str(shm_base / "jax_cache"),
+        "WANDB_DIR": str(shm_base / "wandb"),
+        "WANDB_CACHE_DIR": str(shm_base / "wandb_cache"),
+        "RAY_TEMP_DIR": str(shm_base / "ray"),
+        "RAY_SPILL_DIR": str(shm_base / "ray_spill"),
+    }
+    for key, target in shm_defaults.items():
+        cur = os.environ.get(key, "").strip()
+        if not cur or _is_small_overlay_filesystem(cur):
+            Path(target).mkdir(parents=True, exist_ok=True)
+            os.environ[key] = target
+            applied[key] = target
+
+    if "TMPDIR" in applied:
+        try:
+            os.chmod(applied["TMPDIR"], 0o700)
+        except OSError:
+            pass
+        tempfile.tempdir = None
+    return applied
+
 
 def _resolve_node_local_hf_cache_dir() -> str | None:
-    """Keep Arrow memory-mapped parquet caches on node-local RAM (/dev/shm) rather than shared /vePFS."""
-    explicit = os.environ.get("RLINF_HF_PARQUET_CACHE_DIR", "").strip()
-    if explicit:
-        Path(explicit).mkdir(parents=True, exist_ok=True)
-        return explicit
-    env_cache = os.environ.get("HF_DATASETS_CACHE", "").strip()
-    if env_cache and not env_cache.startswith("/vePFS"):
-        Path(env_cache).mkdir(parents=True, exist_ok=True)
-        return env_cache
-    shm_root = Path("/dev/shm")
-    if shm_root.is_dir() and os.access(shm_root, os.W_OK):
+    """Keep Arrow memory-mapped parquet caches on node-local RAM (/dev/shm) rather than /vePFS or 59 GiB /dev/vdb."""
+    shm = _usable_shm_root()
+    for var_name in ("RLINF_HF_PARQUET_CACHE_DIR", "HF_DATASETS_CACHE"):
+        cand = os.environ.get(var_name, "").strip()
+        if not cand or cand.startswith("/vePFS"):
+            continue
+        if shm is not None and _is_small_overlay_filesystem(cand):
+            # Refuse to write 15-30 GiB Arrow caches onto a 59 GiB container root overlay (/root/.cache or /tmp).
+            continue
+        try:
+            Path(cand).mkdir(parents=True, exist_ok=True)
+            return cand
+        except OSError:
+            continue
+    if shm is not None:
+        preferred = shm / "gary_h100" / "hf_datasets"
+        if (shm / "gary_h100").is_dir():
+            preferred.mkdir(parents=True, exist_ok=True)
+            return str(preferred)
         uid = os.getuid() if hasattr(os, "getuid") else 0
-        local_dir = shm_root / f"rlinf_hf_parquet_uid{uid}"
+        local_dir = shm / f"rlinf_hf_parquet_uid{uid}"
         local_dir.mkdir(parents=True, exist_ok=True)
         return str(local_dir)
     return None
@@ -273,6 +437,9 @@ def compute_rlinf_mixture_norm_stats(
     prompts_out_path: str | Path | None = None,
     horizon: int = DEFAULT_HORIZON,
     num_quantile_bins: int = 5000,
+    use_weighted_frame_indices: bool = False,
+    require_expert_only_flags: Sequence[bool] | None = None,
+    reject_mistake_source: bool = True,
 ) -> dict[str, Any]:
     """Compute unified weighted ``norm_stats.json`` (and optional ``prompts.json``) for RLinf SFT."""
     if len(dataset_dirs) == 0 or len(dataset_dirs) != len(dataset_weights):
@@ -283,6 +450,15 @@ def compute_rlinf_mixture_norm_stats(
     if np.any(w <= 0) or not np.all(np.isfinite(w)):
         raise ValueError(f"Invalid dataset_weights: {dataset_weights}")
     w_norm = w / float(np.sum(w))
+    exp_flags = (
+        [bool(x) for x in require_expert_only_flags]
+        if require_expert_only_flags is not None
+        else [False] * len(dataset_dirs)
+    )
+    if len(exp_flags) != len(dataset_dirs):
+        raise ValueError(
+            f"require_expert_only_flags length {len(exp_flags)} != dataset_dirs length {len(dataset_dirs)}"
+        )
 
     state_rs: list[OpenPiRunningStats] = []
     act_rs: list[OpenPiRunningStats] = []
@@ -290,7 +466,7 @@ def compute_rlinf_mixture_norm_stats(
     prompt_modes: list[str] = []
     schemes: list[str] = []
 
-    for root_in in dataset_dirs:
+    for root_in, req_expert in zip(dataset_dirs, exp_flags, strict=True):
         root = Path(root_in).expanduser().resolve()
         info = json.loads((root / "meta" / "info.json").read_text(encoding="utf-8"))
         if info.get("prompt_mode"):
@@ -307,9 +483,23 @@ def compute_rlinf_mixture_norm_stats(
         state_key = "observation.state" if "observation.state" in features else "state"
         action_key = "action" if "action" in features else "actions"
 
+        w_counts: np.ndarray | None = None
+        w_path = root / WEIGHTED_FRAME_INDICES_RELPATH
+        if use_weighted_frame_indices and w_path.is_file():
+            w_idx = np.asarray(np.load(w_path), dtype=np.int64).reshape(-1)
+            total_expected = int(info.get("total_frames", 0))
+            if len(w_idx) == 0 or int(w_idx.min()) < 0:
+                raise ValueError(f"Invalid weighted_frame_indices.npy under {w_path}")
+            if total_expected > 0 and int(w_idx.max()) >= total_expected:
+                raise ValueError(
+                    f"Out-of-bounds index {int(w_idx.max())} in {w_path} (total_frames={total_expected})"
+                )
+            w_counts = np.bincount(w_idx, minlength=max(total_expected, int(w_idx.max()) + 1))
+
         rs_s = OpenPiRunningStats(num_quantile_bins=num_quantile_bins)
         rs_a = OpenPiRunningStats(num_quantile_bins=num_quantile_bins)
         pq_files = sorted((root / "data").glob("*/*.parquet"))
+        row_cursor = 0
         for pq_f in pq_files:
             with pa.memory_map(str(pq_f), "r") as mm:
                 pf = pq.ParquetFile(mm)
@@ -326,6 +516,10 @@ def compute_rlinf_mixture_norm_stats(
                     nb = len(batch)
                     if nb == 0:
                         continue
+                    batch_start = row_cursor
+                    row_cursor += nb
+
+                    keep_m = np.ones(nb, dtype=bool)
                     if has_fsrc:
                         fsrc = (
                             cmap["frame_source"]
@@ -333,9 +527,27 @@ def compute_rlinf_mixture_norm_stats(
                             .astype(np.int64)
                         )
                         if bool(np.any(fsrc == CONTROL_SOURCE_INJECTED_MISTAKE)):
-                            raise ValueError(
-                                f"Mistake frame_source==4 detected in {pq_f}!"
-                            )
+                            if reject_mistake_source:
+                                raise ValueError(
+                                    f"Mistake frame_source==4 detected in {pq_f}!"
+                                )
+                            keep_m &= fsrc != CONTROL_SOURCE_INJECTED_MISTAKE
+                        if req_expert:
+                            keep_m &= np.isin(fsrc, EXPERT_SOURCES)
+
+                    if w_counts is not None:
+                        end_c = min(batch_start + nb, len(w_counts))
+                        mult = np.zeros(nb, dtype=np.int64)
+                        if end_c > batch_start:
+                            mult[: end_c - batch_start] = w_counts[batch_start:end_c]
+                        mult[~keep_m] = 0
+                        if not bool(np.any(mult > 0)):
+                            continue
+                    elif not bool(np.any(keep_m)):
+                        continue
+                    else:
+                        mult = None
+
                     st = np.asarray(
                         pc.list_flatten(cmap[state_key]).to_numpy(zero_copy_only=False),
                         dtype=np.float32,
@@ -348,28 +560,43 @@ def compute_rlinf_mixture_norm_stats(
                     )
                     if flat_act.size == nb * horizon * JOINT_DIM:
                         ac = flat_act.reshape(nb, horizon, JOINT_DIM).copy()
-                        ac[..., DELTA_MASK] -= st[:, None, DELTA_MASK]
-                        rs_s.update(st)
+                        vk_arr: np.ndarray | None = None
                         if has_valid:
-                            vk = np.clip(
+                            vk_arr = np.clip(
                                 cmap["action_valid_steps"]
                                 .to_numpy(zero_copy_only=False)
                                 .astype(np.int64),
                                 1,
                                 horizon,
                             )
-                            if bool(np.any(vk < horizon)):
-                                mask = (
-                                    np.arange(horizon, dtype=np.int64)[None, :]
-                                    < vk[:, None]
-                                )
-                                rs_a.update(ac[mask])
-                            else:
-                                rs_a.update(ac.reshape(-1, JOINT_DIM))
+                        if mult is not None:
+                            st = np.repeat(st, mult, axis=0)
+                            ac = np.repeat(ac, mult, axis=0)
+                            if vk_arr is not None:
+                                vk_arr = np.repeat(vk_arr, mult, axis=0)
+                        elif not bool(np.all(keep_m)):
+                            st = st[keep_m]
+                            ac = ac[keep_m]
+                            if vk_arr is not None:
+                                vk_arr = vk_arr[keep_m]
+                        ac[..., DELTA_MASK] -= st[:, None, DELTA_MASK]
+                        rs_s.update(st)
+                        if vk_arr is not None and bool(np.any(vk_arr < horizon)):
+                            mask = (
+                                np.arange(horizon, dtype=np.int64)[None, :]
+                                < vk_arr[:, None]
+                            )
+                            rs_a.update(ac[mask])
                         else:
                             rs_a.update(ac.reshape(-1, JOINT_DIM))
                     else:
                         ac_step = flat_act.reshape(nb, JOINT_DIM).copy()
+                        if mult is not None:
+                            st = np.repeat(st, mult, axis=0)
+                            ac_step = np.repeat(ac_step, mult, axis=0)
+                        elif not bool(np.all(keep_m)):
+                            st = st[keep_m]
+                            ac_step = ac_step[keep_m]
                         ac_step[:, DELTA_MASK] -= st[:, DELTA_MASK]
                         rs_s.update(st)
                         rs_a.update(ac_step)
@@ -465,6 +692,7 @@ class _SingleV3ShardDataset(Dataset[dict[str, Any]]):
         require_expert_only: bool = False,
         reject_mistake_source: bool = True,
         max_task_index: int | None = None,
+        use_weighted_frame_indices: bool | None = None,
         decode_videos: bool = True,
     ):
         self.root = Path(root).expanduser().resolve()
@@ -637,19 +865,18 @@ class _SingleV3ShardDataset(Dataset[dict[str, Any]]):
         keep_mask = np.ones(len(self.rows), dtype=bool)
         has_filter = False
 
-        if self.has_frame_source and (
-            self.reject_mistake_source or self.require_expert_only
-        ):
+        if self.has_frame_source:
             fsrc = np.asarray(
                 self.rows.data.column("frame_source").to_numpy(zero_copy_only=False),
                 dtype=np.int64,
             )
-            if self.reject_mistake_source and bool(
-                np.any(fsrc == CONTROL_SOURCE_INJECTED_MISTAKE)
-            ):
-                raise ValueError(
-                    f"Contaminated frame_source==4 (INJECTED_MISTAKE) detected under {self.root}"
-                )
+            if bool(np.any(fsrc == CONTROL_SOURCE_INJECTED_MISTAKE)):
+                if self.reject_mistake_source:
+                    raise ValueError(
+                        f"Contaminated frame_source==4 (INJECTED_MISTAKE) detected under {self.root}"
+                    )
+                keep_mask &= fsrc != CONTROL_SOURCE_INJECTED_MISTAKE
+                has_filter = True
             if self.require_expert_only:
                 exp_m = np.isin(fsrc, EXPERT_SOURCES)
                 if not bool(np.all(exp_m)):
@@ -669,17 +896,45 @@ class _SingleV3ShardDataset(Dataset[dict[str, Any]]):
             has_filter = True
 
         self._valid_mask: np.ndarray | None = keep_mask if has_filter else None
-        if has_filter:
+        self.weighted_indices_path: Path = self.root / WEIGHTED_FRAME_INDICES_RELPATH
+        self.using_weighted_frame_indices: bool = _resolve_use_weighted_frame_indices(
+            use_weighted_frame_indices, self.root
+        )
+        if self.using_weighted_frame_indices and self.weighted_indices_path.is_file():
+            raw_len = len(self.rows)
+            w_idx = np.asarray(
+                np.load(self.weighted_indices_path), dtype=np.int64
+            ).reshape(-1)
+            if len(w_idx) == 0:
+                raise ValueError(
+                    f"Empty weighted_frame_indices.npy under {self.weighted_indices_path}"
+                )
+            if int(w_idx.min()) < 0 or int(w_idx.max()) >= raw_len:
+                raise ValueError(
+                    f"Out-of-bounds raw frame index in {self.weighted_indices_path}: "
+                    f"range [{int(w_idx.min())}, {int(w_idx.max())}] outside [0, {raw_len})"
+                )
+            if self._valid_mask is not None:
+                w_idx = w_idx[self._valid_mask[w_idx]]
+            if len(w_idx) == 0:
+                raise ValueError(
+                    f"0 valid frames retained in weighted_frame_indices.npy after filtering under {self.root}"
+                )
+            self._valid_indices: np.ndarray | None = np.ascontiguousarray(
+                w_idx, dtype=np.int64
+            )
+        elif has_filter:
             valid_indices = np.flatnonzero(keep_mask)
             if len(valid_indices) == 0:
                 raise ValueError(
                     f"0 valid frames retained after filtering under {self.root}"
                 )
-            self._valid_indices: np.ndarray | None = valid_indices
+            self._valid_indices = valid_indices
         else:
             self._valid_indices = None
 
         self._pid = -1
+        self._max_av_cache = _resolve_video_decoder_cache_size(default=64, minimum=12)
         self._av_cache: OrderedDict[Path, Any] = OrderedDict()
 
     def __len__(self) -> int:
@@ -690,6 +945,11 @@ class _SingleV3ShardDataset(Dataset[dict[str, Any]]):
         )
 
     def get_valid_steps(self, index: int) -> int:
+        n = len(self)
+        if index < 0:
+            index += n
+        if not 0 <= index < n:
+            raise IndexError(index)
         raw_index = (
             int(self._valid_indices[index])
             if self._valid_indices is not None
@@ -725,7 +985,7 @@ class _SingleV3ShardDataset(Dataset[dict[str, Any]]):
             else:
                 container = av.open(str(mp4_path))
                 self._av_cache[mp4_path] = container
-                while len(self._av_cache) > 12:
+                while len(self._av_cache) > self._max_av_cache:
                     _, old_c = self._av_cache.popitem(last=False)
                     old_c.close()
             stream = container.streams.video[0]
@@ -853,7 +1113,9 @@ class MultiSourceLeRobotV3Dataset(Dataset[dict[str, Any]]):
         horizon: int | None = None,
         transforms: Sequence[Callable[[dict[str, Any]], dict[str, Any]]] | None = None,
         require_expert_only_flags: Sequence[bool] | None = None,
+        reject_mistake_source: bool = True,
         max_task_index: int | None = None,
+        use_weighted_frame_indices: bool | None = None,
         decode_videos: bool = True,
     ):
         if not dataset_dirs:
@@ -884,7 +1146,9 @@ class MultiSourceLeRobotV3Dataset(Dataset[dict[str, Any]]):
                 d,
                 horizon=horizon,
                 require_expert_only=req,
+                reject_mistake_source=reject_mistake_source,
                 max_task_index=max_task_index,
+                use_weighted_frame_indices=use_weighted_frame_indices,
                 decode_videos=decode_videos,
             )
             for d, req in zip(dataset_dirs, exp_flags, strict=True)
@@ -949,21 +1213,46 @@ class MaskPreservingTransformedDataset(Dataset[dict[str, Any]]):
 
 
 class RLinfWeightedMixtureSampler(Sampler[int]):
-    """Rank-sharded weighted sampler over ``MultiSourceLeRobotV3Dataset`` with O(1) mid-epoch resume."""
+    """Rank-sharded weighted sampler over ``MultiSourceLeRobotV3Dataset`` with O(1) mid-epoch resume.
+
+    Uses 64-bit NumPy ``PCG64`` permutations/choices rather than ``torch.multinomial``,
+    supporting ``> 2**24`` (``16,777,216``) resampled frames without float32 category limits.
+    """
 
     def __init__(
         self,
-        dataset: MultiSourceLeRobotV3Dataset,
+        dataset: MultiSourceLeRobotV3Dataset | Any | None = None,
         *,
+        dataset_sizes: Sequence[int] | None = None,
+        weights: Sequence[float] | None = None,
         num_samples_per_epoch: int | None = None,
         num_replicas: int | None = None,
         rank: int | None = None,
         seed: int = 42,
         drop_last_batch_size: int | None = None,
     ):
-        self.sizes = dataset.dataset_sizes
+        if dataset is not None:
+            sizes = tuple(int(s) for s in dataset.dataset_sizes)
+            raw_w = np.asarray(dataset.weights, dtype=np.float64)
+        else:
+            if dataset_sizes is None:
+                raise ValueError(
+                    "Provide either dataset=... or dataset_sizes=..."
+                )
+            sizes = tuple(int(s) for s in dataset_sizes)
+            raw_w = (
+                np.ones(len(sizes), dtype=np.float64)
+                if weights is None
+                else np.asarray(weights, dtype=np.float64)
+            )
+        if not sizes or any(s <= 0 for s in sizes):
+            raise ValueError(f"All dataset_sizes must be > 0, got {sizes}")
+        if len(raw_w) != len(sizes) or np.any(raw_w <= 0) or not np.all(np.isfinite(raw_w)):
+            raise ValueError(f"Invalid weights={raw_w} for dataset_sizes={sizes}")
+
+        self.sizes = sizes
         self.offsets = np.concatenate([[0], np.cumsum(self.sizes, dtype=np.int64)[:-1]])
-        self.weights = dataset.weights
+        self.weights = raw_w / float(np.sum(raw_w))
         self.num_replicas = (
             int(num_replicas)
             if num_replicas is not None
@@ -1016,26 +1305,36 @@ class RLinfWeightedMixtureSampler(Sampler[int]):
 
     def __iter__(self):
         rng = np.random.Generator(np.random.PCG64(self.seed + self.epoch * 1_000_003))
-        cdf = np.cumsum(self.weights)
-        cdf[-1] = 1.0
-        u0 = float(rng.uniform(0.0, 1.0))
-        grid = (np.arange(self.total_size, dtype=np.float64) + u0) / float(
-            self.total_size
-        )
-        ds_ids = rng.permutation(
-            np.clip(np.searchsorted(cdf, grid, side="right"), 0, len(self.sizes) - 1)
-        )
-
-        global_idx = np.empty(self.total_size, dtype=np.int64)
-        for k, sz in enumerate(self.sizes):
-            pos = np.nonzero(ds_ids == k)[0]
-            if len(pos) == 0:
-                continue
-            cyc, rem = divmod(len(pos), sz)
+        if len(self.sizes) == 1:
+            sz = int(self.sizes[0])
+            cyc, rem = divmod(self.total_size, sz)
             draws = [rng.permutation(sz) for _ in range(cyc)]
             if rem > 0:
                 draws.append(rng.choice(sz, size=rem, replace=False))
-            global_idx[pos] = int(self.offsets[k]) + np.concatenate(draws, axis=0)
+            global_idx = np.concatenate(draws, axis=0)
+        else:
+            cdf = np.cumsum(self.weights)
+            cdf[-1] = 1.0
+            u0 = float(rng.uniform(0.0, 1.0))
+            grid = (np.arange(self.total_size, dtype=np.float64) + u0) / float(
+                self.total_size
+            )
+            ds_ids = rng.permutation(
+                np.clip(
+                    np.searchsorted(cdf, grid, side="right"), 0, len(self.sizes) - 1
+                )
+            )
+
+            global_idx = np.empty(self.total_size, dtype=np.int64)
+            for k, sz in enumerate(self.sizes):
+                pos = np.nonzero(ds_ids == k)[0]
+                if len(pos) == 0:
+                    continue
+                cyc, rem = divmod(len(pos), sz)
+                draws = [rng.permutation(sz) for _ in range(cyc)]
+                if rem > 0:
+                    draws.append(rng.choice(sz, size=rem, replace=False))
+                global_idx[pos] = int(self.offsets[k]) + np.concatenate(draws, axis=0)
 
         rank_indices = global_idx[
             self.rank : self.total_size : self.num_replicas
@@ -1072,6 +1371,11 @@ def _main() -> None:
         help="Optional output prompts.json path",
     )
     ap.add_argument("--horizon", type=int, default=DEFAULT_HORIZON)
+    ap.add_argument(
+        "--use-weighted-frame-indices",
+        action="store_true",
+        help="Weight per-dataset norm_stats by meta/weighted_frame_indices.npy when present",
+    )
     args = ap.parse_args()
 
     compute_rlinf_mixture_norm_stats(
@@ -1080,6 +1384,7 @@ def _main() -> None:
         args.out_norm_stats,
         prompts_out_path=args.out_prompts,
         horizon=args.horizon,
+        use_weighted_frame_indices=args.use_weighted_frame_indices,
     )
     print(
         f"[multi_source_lerobot_v3] Wrote mixture norm_stats -> {args.out_norm_stats}",

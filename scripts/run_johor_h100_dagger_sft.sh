@@ -100,7 +100,10 @@ elif [[ -z "${HEAD_IP:-}" ]]; then
     export HEAD_IP="$(hostname -I | awk '{print $1}')"
 fi
 
-if [[ -f "${RLINF_ROOT}/scripts/ray_node_h100.sh" ]]; then
+if [[ -f "${SCRIPT_DIR}/ray_node_h100.sh" ]]; then
+    # shellcheck disable=SC1091
+    source "${SCRIPT_DIR}/ray_node_h100.sh" env
+elif [[ -f "${RLINF_ROOT}/scripts/ray_node_h100.sh" ]]; then
     # shellcheck disable=SC1091
     source "${RLINF_ROOT}/scripts/ray_node_h100.sh" env
 elif [[ -f "${CONDA_SH}" ]]; then
@@ -110,8 +113,11 @@ elif [[ -f "${CONDA_SH}" ]]; then
 fi
 
 # For single-node runs when no isolated Ray cluster is running on ${RAY_ADDRESS}, allow auto-local Ray
+AUTO_LOCAL_RAY="0"
 if (( NUM_NODES == 1 )) && ! ss -tln 2>/dev/null | grep -q ":${RAY_PORT:-28700} "; then
     unset RAY_ADDRESS
+    AUTO_LOCAL_RAY="1"
+    trap 'type prune_dead_ray_sessions >/dev/null 2>&1 && prune_dead_ray_sessions || true' EXIT
 fi
 
 WORLD_SIZE=$(( NUM_NODES * 8 ))

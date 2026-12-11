@@ -1,0 +1,139 @@
+# Tianji 16D Joint Pi0.5 SFT — Stage 1 Multi-Vehicle Deterministic S-Order (960 episodes, 17.97M frames).
+# Tuned for Johor 3x8 H100 80GB (24 GPUs, 8x400Gb/s NDR InfiniBand) with 2x8 H100 (16 GPUs) overrides noted below.
+#
+# Dataset scale & epoch math (N = 17,972,983 frames across 960 episodes, 4 vehicles x 6 S-bays x 40 ep/cell):
+#   - 3 nodes / 24 GPUs (mbs=8, gbs=192, grad_accum=1):
+#       1.00 epoch = 93,609 steps | 120,000 steps = 1.28 epochs (~5.1x shared screw/drill exposure)
+#       lr = 3.0e-5, warmup = 1,500, save_interval = 20,000 (~26-30h wall time)
+#   - 2 nodes / 16 GPUs override (mbs=8, gbs=128, grad_accum=1):
+#       1.00 epoch = 140,414 steps | 180,000 steps = 1.28 epochs
+#       cluster.num_nodes=2 actor.global_batch_size=128 actor.optim.lr=2.5e-5
+#       actor.optim.min_lr=2.5e-6 actor.optim.lr_warmup_steps=1000
+#       runner.max_steps=180000 runner.save_interval=30000
+#   - Switch to 30-subtask atomic granularity (60 tasks) by overriding:
+#       data.train_data_paths=/vePFS/gary/data/toy_car_all4_sub18_stage1_s_order_960_lerobot_v30/pi05_subtask_fine30_v30
+#       actor.model.openpi_data.norm_stats_path=/vePFS/gary/data/toy_car_all4_sub18_stage1_s_order_960_lerobot_v30/pi05_subtask_fine30_v30/norm_stats.json
+#
+# Recommended environment variable before starting Ray head/workers (960 ep x 3 cams = 2,880 MP4s;
+# 3,000 decoders x 3 MB = ~9 GB/worker, 48 workers/node = ~432 GB / 1.8 TiB RAM -> 100% decoder hit rate):
+#   export TIANJI_VIDEO_DECODER_CACHE_SIZE=3000
+#
+# Launch (3n24g):
+#   # 1) Start isolated Ray cluster on h100-0 (head), h100-1 (rank 1), h100-2 (rank 2):
+#   TIANJI_VIDEO_DECODER_CACHE_SIZE=3000 bash /vePFS/gary/code/RLinf/scripts/ray_node_h100.sh head --rank 0
+#   TIANJI_VIDEO_DECODER_CACHE_SIZE=3000 bash /vePFS/gary/code/RLinf/scripts/ray_node_h100.sh worker --head-ip 192.18.7.139 --rank 1
+#   TIANJI_VIDEO_DECODER_CACHE_SIZE=3000 bash /vePFS/gary/code/RLinf/scripts/ray_node_h100.sh worker --head-ip 192.18.7.139 --rank 2
+#
+#   # 2) Run 24-GPU FSDP SFT on h100-0:
+#   TIANJI_VIDEO_DECODER_CACHE_SIZE=3000 bash /vePFS/gary/code/RLinf/scripts/train_h100_multinode.sh \
+#     --nodes 3 \
+#     --config tianji_stage1_s_order_960_sft_openpi_pi05 \
+#     --data /vePFS/gary/data/toy_car_all4_sub18_stage1_s_order_960_lerobot_v30/pi05_subtask_v30 \
+#     --mbs 8 --gbs 192 --lr 3.0e-5 --warmup-steps 1500 \
+#     --max-steps 120000 --save-interval 20000 \
+#     --run-dir /vePFS/gary/runs/stage1_all4_s_order_960_sub18_3n24g_120k
+
+defaults:
+  - model/pi0_5@actor.model
+  - hybrid_engines/openpi_fsdp@actor.fsdp_config
+  - override hydra/job_logging: stdout
+  - _self_
+
+hydra:
+  run:
+    dir: .
+  output_subdir: null
+  searchpath:
+    - file://${oc.env:EMBODIED_PATH}/config/
+
+cluster:
+  num_nodes: 3
+  component_placement:
+    actor,env,rollout: all
+
+runner:
+  task_type: sft
+  logger:
+    log_path: ${oc.env:TIANJI_RUN_DIR,/vePFS/gary/runs/stage1_all4_s_order_960_sub18_3n24g_120k}
+    project_name: rlinf
+    # Keep experiment_name="tianji_joint_sft_openpi_pi05" for LoopSim training_dashboard compatibility
+    experiment_name: "tianji_joint_sft_openpi_pi05"
+    logger_backends: ["tensorboard"]
+
+  max_epochs: -1
+  max_steps: 120000
+  val_check_interval: -1
+  save_interval: 20000
+
+data:
+  train_data_paths: ${oc.env:TIANJI_SFT_DATA_PATH,/vePFS/gary/data/toy_car_all4_sub18_stage1_s_order_960_lerobot_v30/pi05_subtask_v30}
+  # 6 workers/GPU x 8 GPUs = 48 workers/node (~432 GB RSS at TIANJI_VIDEO_DECODER_CACHE_SIZE=3000)
+  num_workers: 6
+
+actor:
+  group_name: "ActorGroup"
+  training_backend: "fsdp"
+  micro_batch_size: 8
+  global_batch_size: 192
+  seed: 42
+
+  model:
+    precision: fp32
+    model_type: "openpi"
+    pi05: True
+    is_lora: False
+    model_path: ${oc.env:TIANJI_PI05_BASE_PATH,/vePFS/gary/checkpoints/pi05_base_openpi}
+    num_action_chunks: 60
+    action_dim: 16
+    add_value_head: False
+    num_steps: 4
+    openpi_data:
+      repo_id: "tianji_stage1_joint_h60"
+      norm_stats_path: ${oc.env:TIANJI_SFT_NORM_STATS_PATH,/vePFS/gary/data/toy_car_all4_sub18_stage1_s_order_960_lerobot_v30/pi05_subtask_v30/norm_stats.json}
+
+    openpi:
+      embed_dtype: bf16
+      task: sft
+      config_name: "tianji_stage1_joint_h60"
+      num_images_in_input: 3
+      train_expert_only: False
+      action_horizon: 60
+      action_chunk: ${actor.model.num_action_chunks}
+      action_env_dim: ${actor.model.action_dim}
+      num_steps: ${actor.model.num_steps}
+      model_action_dim: 32
+      paligemma_variant: "gemma_2b"
+      action_expert_variant: "gemma_300m"
+      max_token_len: 200
+      discrete_state_input: True
+      torch_compile: False
+      use_rlt: False
+
+  optim:
+    lr: 3.0e-5
+    adam_beta1: 0.9
+    adam_beta2: 0.95
+    adam_eps: 1.0e-08
+    weight_decay: 1.0e-10
+    clip_grad: 1.0
+    total_training_steps: ${runner.max_steps}
+    lr_warmup_steps: 1500
+    lr_scheduler: "openpi_cosine"
+    num_cycles: 0.5
+    min_lr: 3.0e-6
+
+  fsdp_config:
+    strategy: "fsdp"
+    sharding_strategy: "shard_grad_op"
+    use_orig_params: True
+    gradient_checkpointing: False
+    mixed_precision:
+      param_dtype: bf16
+      reduce_dtype: fp32
+      buffer_dtype: fp32
+
+reward:
+  use_reward_model: False
+
+critic:
+  use_critic_model: False
