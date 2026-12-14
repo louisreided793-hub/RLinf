@@ -222,51 +222,70 @@ def _apply_non_wrist_spatial_aug(
     image: torch.Tensor,
     *,
     rng: torch.Generator | None = None,
+    crop_scale: float = 0.95,
+    max_rot_deg: float = 5.0,
 ) -> torch.Tensor:
-    """Apply random 95% crop, resize, and [-5, 5] deg rotation on ``(..., H, W, C)``."""
+    """Apply random crop, resize, and ``[-max_rot_deg, max_rot_deg]`` rotation on ``(..., H, W, C)``."""
     import torchvision.transforms.functional as TF
 
     batch_size = image.shape[0]
-    if batch_size == 0:
+    scale = float(crop_scale)
+    rot_lim = max(0.0, float(max_rot_deg))
+    if batch_size == 0 or (scale >= 1.0 and rot_lim <= 0.0):
         return image
 
     chw_images = image.movedim(-1, -3)
     h, w = chw_images.shape[-2:]
-    crop_h, crop_w = int(h * 0.95), int(w * 0.95)
+    crop_h = max(1, min(h, int(h * scale)))
+    crop_w = max(1, min(w, int(w * scale)))
 
     rng_device = rng.device if rng is not None else "cpu"
-    tops = torch.randint(
-        0, h - crop_h + 1, (batch_size,), generator=rng, device=rng_device
-    ).tolist()
-    lefts = torch.randint(
-        0, w - crop_w + 1, (batch_size,), generator=rng, device=rng_device
-    ).tolist()
-    angles = (
-        torch.rand(
-            (batch_size,), dtype=torch.float32, generator=rng, device=rng_device
-        )
-        * 10.0
-        - 5.0
-    ).tolist()
+    do_crop = scale < 1.0 and (crop_h < h or crop_w < w)
+    if do_crop:
+        tops = torch.randint(
+            0, h - crop_h + 1, (batch_size,), generator=rng, device=rng_device
+        ).tolist()
+        lefts = torch.randint(
+            0, w - crop_w + 1, (batch_size,), generator=rng, device=rng_device
+        ).tolist()
 
-    cropped = torch.stack(
-        [
-            TF.crop(chw_images[i], tops[i], lefts[i], crop_h, crop_w)
-            for i in range(batch_size)
-        ],
-        dim=0,
+    angles = (
+        (
+            torch.rand(
+                (batch_size,), dtype=torch.float32, generator=rng, device=rng_device
+            )
+            * (2.0 * rot_lim)
+            - rot_lim
+        ).tolist()
+        if rot_lim > 0.0
+        else None
     )
-    if cropped.ndim > 4:
-        lead_shape = cropped.shape[:-3]
-        resized = TF.resize(
-            cropped.flatten(0, -4), [h, w], antialias=True
-        ).reshape(*lead_shape, cropped.shape[-3], h, w)
+
+    if do_crop:
+        cropped = torch.stack(
+            [
+                TF.crop(chw_images[i], tops[i], lefts[i], crop_h, crop_w)
+                for i in range(batch_size)
+            ],
+            dim=0,
+        )
+        if cropped.ndim > 4:
+            lead_shape = cropped.shape[:-3]
+            resized = TF.resize(
+                cropped.flatten(0, -4), [h, w], antialias=True
+            ).reshape(*lead_shape, cropped.shape[-3], h, w)
+        else:
+            resized = TF.resize(cropped, [h, w], antialias=True)
     else:
-        resized = TF.resize(cropped, [h, w], antialias=True)
-    rotated = torch.stack(
-        [TF.rotate(resized[i], angles[i], fill=0) for i in range(batch_size)],
-        dim=0,
-    )
+        resized = chw_images
+
+    if angles is not None:
+        rotated = torch.stack(
+            [TF.rotate(resized[i], angles[i], fill=0) for i in range(batch_size)],
+            dim=0,
+        )
+    else:
+        rotated = resized
     return rotated.movedim(-3, -1)
 
 
@@ -275,16 +294,20 @@ def _apply_batched_color_jitter(
     *,
     rng: torch.Generator | None = None,
     factors: torch.Tensor | None = None,
+    bcs: tuple[float, float, float] = (0.3, 0.4, 0.5),
 ) -> torch.Tensor:
     """Apply batched torchvision-equivalent ColorJitter on ``(..., H, W, C)`` in ``[0, 1]``.
 
-    Simulates ``ColorJitter(brightness=0.3, contrast=0.4, saturation=0.5)`` in
+    Simulates ``ColorJitter(brightness=bcs[0], contrast=bcs[1], saturation=bcs[2])`` in
     brightness -> contrast -> saturation order using batched GPU tensor ops.
     When ``rng is None``, random factors are sampled on CPU and transferred
     non-blockingly to avoid GPU-CPU synchronization.
     """
     batch_size = image.shape[0]
     if batch_size == 0:
+        return image
+    b_max, c_max, s_max = float(bcs[0]), float(bcs[1]), float(bcs[2])
+    if factors is None and b_max <= 0.0 and c_max <= 0.0 and s_max <= 0.0:
         return image
 
     dtype = image.dtype
@@ -295,9 +318,9 @@ def _apply_batched_color_jitter(
         )
         if u.device != image.device:
             u = u.to(device=image.device, non_blocking=True)
-        b = (u[:, 0] * 2.0 - 1.0) * 0.3
-        c = (u[:, 1] * 2.0 - 1.0) * 0.4
-        s = (u[:, 2] * 2.0 - 1.0) * 0.5
+        b = (u[:, 0] * 2.0 - 1.0) * max(0.0, b_max)
+        c = (u[:, 1] * 2.0 - 1.0) * max(0.0, c_max)
+        s = (u[:, 2] * 2.0 - 1.0) * max(0.0, s_max)
     else:
         f = factors.to(device=image.device, dtype=torch.float32, non_blocking=True)
         b, c, s = f[:, 0], f[:, 1], f[:, 2]
@@ -355,6 +378,9 @@ def preprocess_observation(
     image_keys: Sequence[str] = IMAGE_KEYS,
     image_resolution: tuple[int, int] = IMAGE_RESOLUTION,
     rng: torch.Generator | None = None,
+    non_wrist_crop_scale: float = 0.95,
+    non_wrist_max_rot_deg: float = 5.0,
+    color_jitter_bcs: tuple[float, float, float] = (0.3, 0.4, 0.5),
 ) -> Observation:
     """Preprocess observations with optional image augmentations.
 
@@ -390,29 +416,39 @@ def preprocess_observation(
             image = resize_with_pad_torch(image, *image_resolution)
 
         if train:
-            # Convert from [-1, 1] to [0, 1] for augmentations
-            image = image / 2.0 + 0.5
-            # Keep matching patches aligned by sharing augmentation across time.
-            augmentation_images = (
-                image.reshape(*history_shape, *image.shape[1:])
-                if history_shape is not None
-                else image
+            spatial_active = ("wrist" not in key) and (
+                float(non_wrist_crop_scale) < 1.0 or float(non_wrist_max_rot_deg) > 0.0
             )
-            if "wrist" not in key:
-                augmentation_images = _apply_non_wrist_spatial_aug(
-                    augmentation_images, rng=rng
+            jitter_active = any(float(v) > 0.0 for v in color_jitter_bcs)
+            if spatial_active or jitter_active:
+                # Convert from [-1, 1] to [0, 1] for augmentations
+                image = image / 2.0 + 0.5
+                # Keep matching patches aligned by sharing augmentation across time.
+                augmentation_images = (
+                    image.reshape(*history_shape, *image.shape[1:])
+                    if history_shape is not None
+                    else image
                 )
-            augmentation_images = _apply_batched_color_jitter(
-                augmentation_images, rng=rng
-            )
-            image = (
-                augmentation_images.flatten(0, 1)
-                if history_shape is not None
-                else augmentation_images
-            )
+                if "wrist" not in key:
+                    augmentation_images = _apply_non_wrist_spatial_aug(
+                        augmentation_images,
+                        rng=rng,
+                        crop_scale=non_wrist_crop_scale,
+                        max_rot_deg=non_wrist_max_rot_deg,
+                    )
+                augmentation_images = _apply_batched_color_jitter(
+                    augmentation_images,
+                    rng=rng,
+                    bcs=color_jitter_bcs,
+                )
+                image = (
+                    augmentation_images.flatten(0, 1)
+                    if history_shape is not None
+                    else augmentation_images
+                )
 
-            # Back to [-1, 1]
-            image = image * 2.0 - 1.0
+                # Back to [-1, 1]
+                image = image * 2.0 - 1.0
 
         out_images[key] = (
             image.reshape(*history_shape, *image.shape[1:])

@@ -148,6 +148,10 @@ def get_model(cfg: Any, torch_dtype: Any = None) -> Any:
         )
 
     if task == "sft":
+        from rlinf.data.datasets.multi_source_lerobot_v3 import (
+            build_tianji_16d_action_dim_weights,
+        )
+
         model = Pi0(
             pi0_config,
             num_steps=num_steps,
@@ -158,6 +162,49 @@ def get_model(cfg: Any, torch_dtype: Any = None) -> Any:
         model.use_action_loss_mask = bool(
             OmegaConf.select(model_cfg, "use_action_loss_mask", default=True)
         )
+        model.slice_to_action_env_dim = bool(
+            OmegaConf.select(model_cfg, "slice_to_action_env_dim", default=True)
+        )
+        raw_tau = OmegaConf.select(model_cfg, "horizon_decay_tau", default=None)
+        model.horizon_decay_tau = float(raw_tau) if raw_tau is not None else None
+        raw_vel_w = OmegaConf.select(model_cfg, "vel_loss_weight", default=0.0)
+        model.vel_loss_weight = float(raw_vel_w) if raw_vel_w is not None else 0.0
+
+        raw_grip_w = OmegaConf.select(model_cfg, "gripper_loss_weight", default=1.0)
+        gripper_w = float(raw_grip_w) if raw_grip_w is not None else 1.0
+        raw_span_p = OmegaConf.select(
+            model_cfg, "action_span_weight_power", default=0.0
+        )
+        span_p = float(raw_span_p) if raw_span_p is not None else 0.0
+        norm_stats_path = (
+            OmegaConf.select(cfg, "openpi_data.norm_stats_path", default=None)
+            or OmegaConf.select(
+                cfg, "actor.model.openpi_data.norm_stats_path", default=None
+            )
+            or OmegaConf.select(model_cfg, "norm_stats_path", default=None)
+        )
+        model.sft_action_dim_weights = build_tianji_16d_action_dim_weights(
+            gripper_loss_weight=gripper_w,
+            action_span_weight_power=span_p,
+            norm_stats_path=norm_stats_path,
+            action_env_dim=action_env_dim,
+        )
+
+        raw_crop = OmegaConf.select(model_cfg, "non_wrist_crop_scale", default=0.95)
+        model.non_wrist_crop_scale = float(raw_crop) if raw_crop is not None else 0.95
+        raw_rot = OmegaConf.select(model_cfg, "non_wrist_max_rot_deg", default=5.0)
+        model.non_wrist_max_rot_deg = float(raw_rot) if raw_rot is not None else 5.0
+        bcs_cfg = OmegaConf.select(model_cfg, "color_jitter_bcs", default=None)
+        if bcs_cfg is None:
+            model.color_jitter_bcs = (0.3, 0.4, 0.5)
+        else:
+            bcs_tuple = tuple(float(x) for x in bcs_cfg)
+            if len(bcs_tuple) != 3:
+                raise ValueError(
+                    "actor.model.openpi.color_jitter_bcs must have 3 floats "
+                    f"(brightness, contrast, saturation); got {bcs_tuple!r}"
+                )
+            model.color_jitter_bcs = bcs_tuple
     elif task == "eval":
         from rlinf.models.embodiment.openpi.tasks.eval import Pi0Eval
 

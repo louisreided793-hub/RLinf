@@ -51,6 +51,8 @@ DEFAULT_HORIZON: int = 60
 DELTA_MASK: np.ndarray = np.array(
     [True] * 7 + [False] + [True] * 7 + [False], dtype=bool
 )
+JOINT_ARM_DIMS: tuple[int, ...] = (0, 1, 2, 3, 4, 5, 6, 8, 9, 10, 11, 12, 13, 14)
+JOINT_GRIPPER_DIMS: tuple[int, ...] = (7, 15)
 
 CONTROL_SOURCE_SCRIPTED_EXPERT: int = 0
 CONTROL_SOURCE_POLICY: int = 1
@@ -438,6 +440,7 @@ def compute_rlinf_mixture_norm_stats(
     horizon: int = DEFAULT_HORIZON,
     num_quantile_bins: int = 5000,
     use_weighted_frame_indices: bool = False,
+    anchor_gripper_quantiles: bool = False,
     require_expert_only_flags: Sequence[bool] | None = None,
     reject_mistake_source: bool = True,
 ) -> dict[str, Any]:
@@ -613,6 +616,15 @@ def compute_rlinf_mixture_norm_stats(
             ),
         }
     }
+    if anchor_gripper_quantiles:
+        for sec in ("state", "actions"):
+            q01_list = payload["norm_stats"][sec]["q01"]
+            q99_list = payload["norm_stats"][sec]["q99"]
+            for gd in JOINT_GRIPPER_DIMS:
+                if gd < len(q01_list) and gd < len(q99_list):
+                    q01_list[gd] = 0.0
+                    q99_list[gd] = 1.0
+
     dst = Path(out_path).expanduser()
     dst.parent.mkdir(parents=True, exist_ok=True)
     tmp = dst.with_suffix(".json.tmp")
@@ -645,19 +657,117 @@ def compute_rlinf_mixture_norm_stats(
     return payload
 
 
+def build_tianji_16d_action_dim_weights(
+    *,
+    gripper_loss_weight: float = 1.0,
+    action_span_weight_power: float = 0.0,
+    norm_stats_path: str | Path | None = None,
+    action_env_dim: int = JOINT_DIM,
+) -> torch.Tensor | None:
+    """Build normalized 16D SFT action dimension weights (mean == 1.0).
+
+    Returns ``None`` when ``gripper_loss_weight == 1.0`` and
+    ``action_span_weight_power == 0.0`` (zero-overhead legacy path).
+    """
+    grip_w = float(gripper_loss_weight)
+    span_p = float(action_span_weight_power)
+    if grip_w == 1.0 and span_p == 0.0:
+        return None
+
+    env_dim = int(action_env_dim)
+    if env_dim <= 0:
+        raise ValueError(f"action_env_dim must be > 0, got {action_env_dim!r}")
+    if grip_w < 0.0 or not np.isfinite(grip_w):
+        raise ValueError(
+            f"gripper_loss_weight must be finite and >= 0, got {gripper_loss_weight!r}"
+        )
+    if span_p < 0.0 or not np.isfinite(span_p):
+        raise ValueError(
+            f"action_span_weight_power must be finite and >= 0, got {action_span_weight_power!r}"
+        )
+
+    w = np.ones(env_dim, dtype=np.float64)
+    joint_dims = [d for d in JOINT_ARM_DIMS if d < env_dim]
+
+    if span_p > 0.0 and norm_stats_path is not None and len(joint_dims) > 0:
+        ns_file = Path(norm_stats_path).expanduser()
+        if ns_file.is_file():
+            doc = json.loads(ns_file.read_text(encoding="utf-8"))
+            act_stats = doc.get("norm_stats", doc).get("actions", {})
+            q01 = act_stats.get("q01")
+            q99 = act_stats.get("q99")
+            if q01 is not None and q99 is not None:
+                q01_arr = np.asarray(q01, dtype=np.float64)
+                q99_arr = np.asarray(q99, dtype=np.float64)
+                valid_j = [
+                    d for d in joint_dims if d < len(q01_arr) and d < len(q99_arr)
+                ]
+                if valid_j:
+                    span_d = np.maximum(q99_arr[valid_j] - q01_arr[valid_j], 1e-4)
+                    rel_span = span_d / float(np.mean(span_d))
+                    j_w = np.power(rel_span, span_p)
+                    j_w = j_w / max(float(np.mean(j_w)), 1e-12)
+                    w[valid_j] = j_w
+
+    if env_dim >= 16:
+        w[list(JOINT_GRIPPER_DIMS)] = grip_w
+
+    w_mean = float(np.mean(w))
+    if w_mean <= 0.0:
+        raise ValueError("Action dimension weights sum to zero")
+    w = (w / w_mean).astype(np.float32)
+    return torch.from_numpy(w)
+
+
 def compute_masked_pi0_sft_loss(
     per_elem_sq_error: torch.Tensor,
     *,
     action_valid_steps: torch.Tensor | None = None,
     action_loss_mask: torch.Tensor | None = None,
+    action_env_dim: int | None = None,
+    dim_weights: torch.Tensor | Sequence[float] | np.ndarray | None = None,
+    horizon_decay_tau: float | None = None,
+    time_weights: torch.Tensor | Sequence[float] | np.ndarray | None = None,
 ) -> torch.Tensor:
-    """Drop-in masked Flow-Matching MSE reduction for ``rlinf/models/embodiment/openpi/pi0.py``.
+    """Drop-in masked & weighted Flow-Matching MSE reduction for ``rlinf/models/embodiment/openpi/pi0.py``.
 
-    When ``action_valid_steps`` and ``action_loss_mask`` are ``None`` (or all ``== H``),
-    returns ``per_elem_sq_error.mean()`` bit-identically.
+    When optional weights are inactive and ``action_valid_steps`` / ``action_loss_mask``
+    cover all horizon steps, returns ``err_f.mean()`` bit-identically.
     """
     err_f = per_elem_sq_error.float()
+    if action_env_dim is not None and 0 < int(action_env_dim) < err_f.shape[-1]:
+        err_f = err_f[:, :, : int(action_env_dim)]
     bsize, horizon, action_dim = err_f.shape
+
+    tau_val = float(horizon_decay_tau) if horizon_decay_tau is not None else 0.0
+    has_dim_w = dim_weights is not None
+    has_time_w = (time_weights is not None) or (tau_val > 0.0)
+
+    if not has_dim_w and not has_time_w:
+        if action_loss_mask is not None:
+            mask = (
+                action_loss_mask.squeeze(-1)
+                if action_loss_mask.ndim == 3
+                else action_loss_mask
+            )
+            if mask.dtype == torch.bool and bool(mask.all()):
+                return err_f.mean()
+            mask_f = mask.to(device=err_f.device, dtype=torch.float32)
+        elif action_valid_steps is not None:
+            vk = action_valid_steps.to(device=err_f.device, dtype=torch.long).reshape(
+                bsize
+            )
+            if bool((vk >= horizon).all()):
+                return err_f.mean()
+            grid = torch.arange(horizon, device=err_f.device, dtype=torch.long)[
+                None, :
+            ]
+            mask_f = (grid < vk[:, None]).to(dtype=torch.float32)
+        else:
+            return err_f.mean()
+
+        denom = mask_f.sum().clamp_min(1.0) * float(action_dim)
+        return (err_f * mask_f[:, :, None]).sum() / denom
 
     if action_loss_mask is not None:
         mask = (
@@ -665,20 +775,50 @@ def compute_masked_pi0_sft_loss(
             if action_loss_mask.ndim == 3
             else action_loss_mask
         )
-        if mask.dtype == torch.bool and bool(mask.all()):
-            return err_f.mean()
         mask_f = mask.to(device=err_f.device, dtype=torch.float32)
     elif action_valid_steps is not None:
         vk = action_valid_steps.to(device=err_f.device, dtype=torch.long).reshape(bsize)
-        if bool((vk >= horizon).all()):
-            return err_f.mean()
         grid = torch.arange(horizon, device=err_f.device, dtype=torch.long)[None, :]
         mask_f = (grid < vk[:, None]).to(dtype=torch.float32)
     else:
-        return err_f.mean()
+        mask_f = torch.ones(
+            (bsize, horizon), device=err_f.device, dtype=torch.float32
+        )
 
-    denom = mask_f.sum().clamp_min(1.0) * float(action_dim)
-    return (err_f * mask_f[:, :, None]).sum() / denom
+    if has_dim_w:
+        w_dim = (
+            dim_weights.to(device=err_f.device, dtype=torch.float32).reshape(-1)
+            if isinstance(dim_weights, torch.Tensor)
+            else torch.as_tensor(
+                dim_weights, device=err_f.device, dtype=torch.float32
+            ).reshape(-1)
+        )
+        if w_dim.numel() != action_dim:
+            raise ValueError(
+                f"dim_weights length {w_dim.numel()} does not match action_dim {action_dim}"
+            )
+        w_dim = w_dim / w_dim.mean().clamp_min(1e-8)
+        err_f = err_f * w_dim[None, None, :]
+
+    if time_weights is not None:
+        w_time = (
+            time_weights.to(device=err_f.device, dtype=torch.float32).reshape(horizon)
+            if isinstance(time_weights, torch.Tensor)
+            else torch.as_tensor(
+                time_weights, device=err_f.device, dtype=torch.float32
+            ).reshape(horizon)
+        )
+        w_step = mask_f * w_time[None, :]
+    elif tau_val > 0.0:
+        w_time = torch.exp(
+            -torch.arange(horizon, device=err_f.device, dtype=torch.float32) / tau_val
+        )
+        w_step = mask_f * w_time[None, :]
+    else:
+        w_step = mask_f
+
+    denom = w_step.sum().clamp_min(1e-6) * float(action_dim)
+    return (err_f * w_step[:, :, None]).sum() / denom
 
 
 class _SingleV3ShardDataset(Dataset[dict[str, Any]]):
@@ -1376,6 +1516,11 @@ def _main() -> None:
         action="store_true",
         help="Weight per-dataset norm_stats by meta/weighted_frame_indices.npy when present",
     )
+    ap.add_argument(
+        "--anchor-gripper-quantiles",
+        action="store_true",
+        help="Anchor gripper dims (7, 15) quantiles to q01=0.0, q99=1.0 in state and actions",
+    )
     args = ap.parse_args()
 
     compute_rlinf_mixture_norm_stats(
@@ -1385,6 +1530,7 @@ def _main() -> None:
         prompts_out_path=args.out_prompts,
         horizon=args.horizon,
         use_weighted_frame_indices=args.use_weighted_frame_indices,
+        anchor_gripper_quantiles=args.anchor_gripper_quantiles,
     )
     print(
         f"[multi_source_lerobot_v3] Wrote mixture norm_stats -> {args.out_norm_stats}",

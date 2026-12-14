@@ -15,6 +15,7 @@ training. Quantile normalization precedes the model padding to width 32.
 from __future__ import annotations
 
 import dataclasses
+import os
 import pathlib
 
 import einops
@@ -265,6 +266,8 @@ class TianjiJointInputs(transforms.DataTransformFn):
 
     model_type: _model.ModelType
     model_action_dim: int
+    state_noise_std: float = 0.0
+    state_noise_prob: float = 0.5
 
     def __call__(self, data: dict) -> dict:
         state = np.asarray(data["observation/state"], dtype=np.float32)
@@ -292,6 +295,65 @@ class TianjiJointInputs(transforms.DataTransformFn):
             actions = actions.copy()
             actions[..., JOINT_DIMS] -= state[..., None, JOINT_DIMS]
             inputs["actions"] = actions
+
+            eff_std = float(self.state_noise_std)
+            eff_prob = float(self.state_noise_prob)
+            if eff_std == 0.0:
+                env_std = os.environ.get("TIANJI_STATE_NOISE_STD", "").strip()
+                if env_std:
+                    eff_std = float(env_std)
+                    env_prob = os.environ.get("TIANJI_STATE_NOISE_PROB", "").strip()
+                    if env_prob:
+                        eff_prob = float(env_prob)
+
+            if eff_std > 0.0 and eff_prob > 0.0:
+                max_abs = 2.0 * eff_std
+                if state.ndim == 1:
+                    if eff_prob >= 1.0 or float(np.random.random()) < eff_prob:
+                        noisy_state = state.copy()
+                        orig_j = state[JOINT_DIMS]
+                        noise = np.clip(
+                            np.random.normal(0.0, eff_std, size=(len(JOINT_DIMS),)),
+                            -max_abs,
+                            max_abs,
+                        ).astype(np.float32)
+                        cand = (orig_j + noise).astype(np.float32)
+                        cand = np.where(
+                            np.abs(cand.astype(np.float64) - orig_j.astype(np.float64))
+                            > max_abs,
+                            np.nextafter(cand, orig_j),
+                            cand,
+                        )
+                        noisy_state[JOINT_DIMS] = cand
+                        inputs["state"] = noisy_state
+                else:
+                    lead_shape = state.shape[:-1]
+                    apply_mask = (
+                        np.ones(lead_shape, dtype=bool)
+                        if eff_prob >= 1.0
+                        else (np.random.random(size=lead_shape) < eff_prob)
+                    )
+                    if bool(np.any(apply_mask)):
+                        noisy_state = state.copy()
+                        orig_j = state[..., JOINT_DIMS]
+                        noise = np.clip(
+                            np.random.normal(
+                                0.0, eff_std, size=(*lead_shape, len(JOINT_DIMS))
+                            ),
+                            -max_abs,
+                            max_abs,
+                        ).astype(np.float32)
+                        cand = (orig_j + noise).astype(np.float32)
+                        cand = np.where(
+                            np.abs(cand.astype(np.float64) - orig_j.astype(np.float64))
+                            > max_abs,
+                            np.nextafter(cand, orig_j),
+                            cand,
+                        )
+                        noisy_state[..., JOINT_DIMS] = np.where(
+                            apply_mask[..., None], cand, orig_j
+                        )
+                        inputs["state"] = noisy_state
         if "prompt" in data:
             prompt = data["prompt"]
             inputs["prompt"] = (
@@ -322,6 +384,8 @@ class TianjiJointDataConfig(DataConfigFactory):
     default_prompt: str | None = None
     repo_id: str = "tianji_stage1_joint"
     max_task_index: int | None = None
+    state_noise_std: float = 0.0
+    state_noise_prob: float = 0.5
 
     @override
     def create(
@@ -333,6 +397,8 @@ class TianjiJointDataConfig(DataConfigFactory):
                 TianjiJointInputs(
                     model_type=model_config.model_type,
                     model_action_dim=int(model_config.action_dim),
+                    state_noise_std=float(self.state_noise_std),
+                    state_noise_prob=float(self.state_noise_prob),
                 )
             ],
             outputs=[TianjiJointOutputs()],

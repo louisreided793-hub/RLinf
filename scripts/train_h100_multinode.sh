@@ -20,6 +20,16 @@
 #   TIANJI_VIDEO_DECODER_CACHE_SIZE=3600 bash scripts/train_h100_multinode.sh --nodes 3 \
 #     --config tianji_stage1_v2_fine30_200k_sft_openpi_pi05 \
 #     --data /vePFS/gary/data/toy_car_all4_stage1_v2_1200_lerobot_v30/pi05_subtask_fine30_v30
+#
+#   # 2-node 16-GPU SFT on Stage-1 v3 408-episode NYX fine30 dataset (120k steps, weighted_frame_indices.npy):
+#   TIANJI_VIDEO_DECODER_CACHE_SIZE=1500 bash scripts/train_h100_multinode.sh --nodes 2 \
+#     --config tianji_stage1_v3_fine30_120k_sft_openpi_pi05 \
+#     --data /vePFS/gary/data/toy_car_all4_stage1_v3_s_order_408_lerobot_v30/pi05_subtask_fine30_v30
+#
+#   # 2-node 16-GPU SFT on Stage-1 v4 408-episode NYX fine30 dataset (§8.3 loss slicing/weighting/vel/calibrated aug):
+#   TIANJI_VIDEO_DECODER_CACHE_SIZE=1500 bash scripts/train_h100_multinode.sh --nodes 2 \
+#     --config tianji_stage1_v4_fine30_120k_sft_openpi_pi05 \
+#     --data /vePFS/gary/data/toy_car_all4_stage1_v4_s_order_408_lerobot_v30/pi05_subtask_fine30_v30
 
 set -euo pipefail
 

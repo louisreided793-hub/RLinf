@@ -1,0 +1,158 @@
+# Tianji 16D Joint Pi0.5 SFT — Stage-1 v3 NYX + workcell_v2 Correlated 6-Car Lifecycle + fine30 + Weighted Frame Resampling
+# (408 episodes = 6 S-order car_tray_small bays x 4 vehicles x 17 ep/cell, 3,708,648 frames @ 30 Hz,
+#  30 atomic subtasks / 88 prompts with spatial car-bay + spatial wheel-rod + vehicle-specific disambiguation).
+#
+# Native target: Johor 2x8 H100 80GB (`h100-0` + `h100-1`, 16 GPUs, 8x400Gb/s NDR InfiniBand), with 3x8 H100 (24 GPUs) notes below.
+#
+# Dataset scale & epoch math (N = 3,708,648 frames across 408 episodes, ~303.0 s / 9,090 frames per episode):
+#   - 2 nodes / 16 GPUs (mbs=8, gbs=128, grad_accum=1 -> 15,360,000 sampled chunks at 120,000 steps):
+#       * 1.00 raw epoch = 3,708,648 / 128 = 28,974 steps (~6.3h wall time @ ~0.78 s/step)
+#       * 120,000 steps  = 4.14 raw epochs (~70.4 passes per (vehicle, S-bay) cell; ~26h wall time)
+#       * Effective subtask exposure via meta/weighted_frame_indices.npy (reweight_preset=stage1_v2):
+#           - pick_car          ( 4.68% -> 11.85% share, 2.53x boost) : ~10.5 effective epochs
+#           - extract_wheel     ( 9.41% -> 23.00% share, 2.45x boost) : ~10.1 effective epochs
+#           - place_screw       (12.74% -> 19.11% share, 1.50x boost) :  ~6.2 effective epochs
+#           - install_wheel     (10.07% -> 11.82% share, 1.17x boost) :  ~4.9 effective epochs
+#           - grasp_return_drill(22.74% -> 17.03% share, 0.75x)       :  ~3.1 effective epochs
+#           - lay_flip_output   (28.38% -> 14.92% share, 0.53x)       :  ~2.2 effective epochs
+#           - drive_screw hold  (11.98% ->  2.26% share, 0.19x)       :  ~0.8 effective epochs
+#       * Checkpoints saved every 20,000 steps (20k, 40k, 60k, 80k, 100k, 120k)
+#         for closed-loop Sim evaluation at ~1.4 ep (40k), ~2.1 ep (60k), ~2.8 ep (80k), ~3.5 ep (100k), ~4.1 ep (120k).
+#
+#   - 3 nodes / 24 GPUs override (mbs=8, gbs=192, grad_accum=1):
+#       * 1.00 raw epoch = 19,316 steps | 80,000 steps = 4.14 raw epochs
+#       * CLI flags on train_h100_multinode.sh:
+#           --nodes 3 --lr 3.0e-5 --min-lr 3.0e-6 --warmup-steps 1000 --max-steps 80000 --save-interval 20000
+#
+#   - Switch to 18-subtask `fine` granularity (100 tasks, `pi05_subtask_v30`) by overriding:
+#       --data /vePFS/gary/data/toy_car_all4_stage1_v3_s_order_408_lerobot_v30/pi05_subtask_v30
+#
+# Recommended environment variables before starting Ray head/workers (408 ep x 3 cams = 1,224 MP4s;
+# TIANJI_VIDEO_DECODER_CACHE_SIZE=1500 holds 100% of decoders in memory across 48 workers/node on 1.8 TiB RAM nodes):
+#   export TIANJI_VIDEO_DECODER_CACHE_SIZE=1500
+#   export TIANJI_USE_WEIGHTED_INDICES=auto
+#
+# Launch (2n16g on h100-0 + h100-1):
+#   # 1) Start isolated Ray cluster on h100-0 (head, rank 0) and h100-1 (worker, rank 1):
+#   TIANJI_VIDEO_DECODER_CACHE_SIZE=1500 bash /vePFS/gary/code/RLinf/scripts/ray_node_h100.sh head --rank 0
+#   TIANJI_VIDEO_DECODER_CACHE_SIZE=1500 bash /vePFS/gary/code/RLinf/scripts/ray_node_h100.sh worker --head-ip 192.18.7.139 --rank 1
+#
+#   # 2) Run 16-GPU FSDP SFT on h100-0 (inherits 2n16g / 120k / 20k / 2.5e-5 / warmup=1200 from this YAML):
+#   TIANJI_VIDEO_DECODER_CACHE_SIZE=1500 bash /vePFS/gary/code/RLinf/scripts/train_h100_multinode.sh \
+#     --nodes 2 \
+#     --config tianji_stage1_v3_fine30_120k_sft_openpi_pi05 \
+#     --data /vePFS/gary/data/toy_car_all4_stage1_v3_s_order_408_lerobot_v30/pi05_subtask_fine30_v30 \
+#     --run-dir /vePFS/gary/runs/stage1_v3_all4_408_fine30_2n16g_120k
+
+defaults:
+  - model/pi0_5@actor.model
+  - hybrid_engines/openpi_fsdp@actor.fsdp_config
+  - override hydra/job_logging: stdout
+  - _self_
+
+hydra:
+  run:
+    dir: .
+  output_subdir: null
+  searchpath:
+    - file://${oc.env:EMBODIED_PATH}/config/
+
+cluster:
+  num_nodes: 2
+  component_placement:
+    actor,env,rollout: all
+
+runner:
+  task_type: sft
+  logger:
+    log_path: ${oc.env:TIANJI_RUN_DIR,/vePFS/gary/runs/stage1_v3_all4_408_fine30_2n16g_120k}
+    project_name: rlinf
+    # Keep experiment_name="tianji_joint_sft_openpi_pi05" for LoopSim training_dashboard compatibility
+    experiment_name: "tianji_joint_sft_openpi_pi05"
+    logger_backends: ["tensorboard"]
+
+  max_epochs: -1
+  max_steps: 120000
+  val_check_interval: -1
+  save_interval: 20000
+
+data:
+  # Activates MultiSourceLeRobotV3Dataset + RLinfWeightedMixtureSampler + meta/weighted_frame_indices.npy
+  # + action_valid_steps tail clamping & action_loss_mask on RLinf tianji_hil.
+  multi_source_enabled: True
+  train_data_paths: ${oc.env:TIANJI_SFT_DATA_PATH,/vePFS/gary/data/toy_car_all4_stage1_v3_s_order_408_lerobot_v30/pi05_subtask_fine30_v30}
+  dataset_dirs:
+    - ${oc.env:TIANJI_SFT_DATA_PATH,/vePFS/gary/data/toy_car_all4_stage1_v3_s_order_408_lerobot_v30/pi05_subtask_fine30_v30}
+  dataset_weights: [1.0]
+  require_expert_only_flags: [False]
+  # 6 workers/GPU x 8 GPUs = 48 workers/node (set TIANJI_VIDEO_DECODER_CACHE_SIZE=1500 for 100% hit on 1,224 MP4s)
+  num_workers: 6
+
+actor:
+  group_name: "ActorGroup"
+  training_backend: "fsdp"
+  micro_batch_size: 8
+  global_batch_size: 128
+  seed: 42
+
+  model:
+    precision: fp32
+    model_type: "openpi"
+    pi05: True
+    is_lora: False
+    model_path: ${oc.env:TIANJI_PI05_BASE_PATH,/vePFS/gary/checkpoints/pi05_base_openpi}
+    num_action_chunks: 60
+    action_dim: 16
+    add_value_head: False
+    num_steps: 4
+    openpi_data:
+      repo_id: "tianji_stage1_joint_h60"
+      norm_stats_path: ${oc.env:TIANJI_SFT_NORM_STATS_PATH,/vePFS/gary/data/toy_car_all4_stage1_v3_s_order_408_lerobot_v30/pi05_subtask_fine30_v30/norm_stats.json}
+
+    openpi:
+      embed_dtype: bf16
+      task: sft
+      config_name: "tianji_stage1_joint_h60"
+      num_images_in_input: 3
+      train_expert_only: False
+      action_horizon: 60
+      action_chunk: ${actor.model.num_action_chunks}
+      action_env_dim: ${actor.model.action_dim}
+      num_steps: ${actor.model.num_steps}
+      model_action_dim: 32
+      paligemma_variant: "gemma_2b"
+      action_expert_variant: "gemma_300m"
+      max_token_len: 200
+      discrete_state_input: True
+      use_action_loss_mask: True
+      torch_compile: False
+      use_rlt: False
+
+  optim:
+    lr: 2.5e-5
+    adam_beta1: 0.9
+    adam_beta2: 0.95
+    adam_eps: 1.0e-08
+    weight_decay: 1.0e-10
+    clip_grad: 1.0
+    total_training_steps: ${runner.max_steps}
+    lr_warmup_steps: 1200
+    lr_scheduler: "openpi_cosine"
+    num_cycles: 0.5
+    min_lr: 2.5e-6
+
+  fsdp_config:
+    strategy: "fsdp"
+    sharding_strategy: "shard_grad_op"
+    use_orig_params: True
+    gradient_checkpointing: False
+    mixed_precision:
+      param_dtype: bf16
+      reduce_dtype: fp32
+      buffer_dtype: fp32
+
+reward:
+  use_reward_model: False
+
+critic:
+  use_critic_model: False

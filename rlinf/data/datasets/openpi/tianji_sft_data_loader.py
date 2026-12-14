@@ -16,8 +16,10 @@
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import os
+import sys
 from bisect import bisect_right
 from functools import lru_cache
 from pathlib import Path
@@ -69,6 +71,42 @@ def _resolve_max_task_index(cfg: Any) -> int | None:
     if env_val:
         return int(env_val)
     return None
+
+
+def _ensure_jax_cpu_when_cuda_hidden() -> None:
+    if os.environ.get("CUDA_VISIBLE_DEVICES") == "" and not os.environ.get(
+        "JAX_PLATFORMS"
+    ):
+        os.environ["JAX_PLATFORMS"] = "cpu"
+        if "jax" in sys.modules:
+            try:
+                import jax
+
+                jax.config.update("jax_platforms", "cpu")
+            except Exception:
+                pass
+
+
+def _apply_tianji_state_noise_config(
+    config: Any, cfg: Any, *, eval_dataset: bool = False
+) -> Any:
+    if eval_dataset or not dataclasses.is_dataclass(getattr(config, "data", None)):
+        return config
+    data_factory = config.data
+    if not hasattr(data_factory, "state_noise_std"):
+        return config
+    raw_std = OmegaConf.select(cfg, "data.state_noise_std", default=None)
+    raw_prob = OmegaConf.select(cfg, "data.state_noise_prob", default=None)
+    updates: dict[str, Any] = {}
+    if raw_std is not None:
+        updates["state_noise_std"] = float(raw_std)
+    if raw_prob is not None:
+        updates["state_noise_prob"] = float(raw_prob)
+    if not updates:
+        return config
+    return dataclasses.replace(
+        config, data=dataclasses.replace(data_factory, **updates)
+    )
 
 
 class TianjiV3Dataset:
@@ -241,6 +279,7 @@ def build_tianji_sft_dataloader(
     if not eval_dataset and bool(
         OmegaConf.select(cfg, "data.multi_source_enabled", default=False)
     ):
+        _ensure_jax_cpu_when_cuda_hidden()
         from openpi.training import data_loader
 
         from rlinf.data.datasets.multi_source_lerobot_v3 import (
@@ -261,6 +300,9 @@ def build_tianji_sft_dataloader(
 
         config = build_official_openpi_sft_config(
             cfg, world_size, str(dataset_dirs[0]), eval_dataset
+        )
+        config = _apply_tianji_state_noise_config(
+            config, cfg, eval_dataset=eval_dataset
         )
         data_config = config.data.create(config.assets_dirs, config.model)
         max_task_index = _resolve_max_task_index(cfg)
@@ -306,9 +348,11 @@ def build_tianji_sft_dataloader(
             cfg, world_size, rank, data_paths, eval_dataset
         )
 
+    _ensure_jax_cpu_when_cuda_hidden()
     from openpi.training import data_loader
 
     config = build_official_openpi_sft_config(cfg, world_size, data_paths, eval_dataset)
+    config = _apply_tianji_state_noise_config(config, cfg, eval_dataset=eval_dataset)
     data_config = config.data.create(config.assets_dirs, config.model)
     max_task_index = _resolve_max_task_index(cfg)
     raw = TianjiV3Dataset(

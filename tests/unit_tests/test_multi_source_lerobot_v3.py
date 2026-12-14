@@ -8,6 +8,10 @@
 
 from __future__ import annotations
 
+import os
+if os.environ.get("CUDA_VISIBLE_DEVICES") == "":
+    os.environ.setdefault("JAX_PLATFORMS", "cpu")
+
 import json
 from pathlib import Path
 from types import SimpleNamespace

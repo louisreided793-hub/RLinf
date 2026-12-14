@@ -386,11 +386,13 @@ class Pi0(model.BaseModel):
         rng: torch.Generator | None = None,
         noise: torch.Tensor | None = None,
         time: torch.Tensor | None = None,
-    ) -> torch.Tensor:
-        """Compute flow matching loss.
+        return_vel_sq_error: bool = False,
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+        """Compute flow matching loss (and optional first-order velocity error).
 
         Returns:
-            loss: (B, action_horizon, action_dim) per-element MSE
+            loss: (B, action_horizon, action_dim) per-element MSE, or
+            ``(pos_sq_err, vel_sq_err)`` when ``return_vel_sq_error=True``.
         """
         B = actions.shape[0]
         device = actions.device
@@ -398,7 +400,14 @@ class Pi0(model.BaseModel):
         # Preprocess first (requires float32 for image ops), then cast the
         # observation to embed_dtype for Gemma / SigLIP. Keep actions in
         # fp32 like the RL sampler: action / time projections stay fp32.
-        observation = model.preprocess_observation(observation, train=train, rng=rng)
+        observation = model.preprocess_observation(
+            observation,
+            train=train,
+            rng=rng,
+            non_wrist_crop_scale=getattr(self, "non_wrist_crop_scale", 0.95),
+            non_wrist_max_rot_deg=getattr(self, "non_wrist_max_rot_deg", 5.0),
+            color_jitter_bcs=getattr(self, "color_jitter_bcs", (0.3, 0.4, 0.5)),
+        )
 
         observation = model._observation_to_dtype(observation, self.embed_dtype)
         actions = actions.to(dtype=torch.float32)
@@ -447,7 +456,13 @@ class Pi0(model.BaseModel):
 
         v_t = self.velocity_from_suffix(suffix_out[:, -self.action_horizon :])
 
-        return torch.square(v_t - u_t)
+        pos_sq_err = torch.square(v_t - u_t)
+        if not return_vel_sq_error:
+            return pos_sq_err
+        vel_sq_err = torch.square(
+            (v_t[:, 1:] - v_t[:, :-1]) - (u_t[:, 1:] - u_t[:, :-1])
+        )
+        return pos_sq_err, vel_sq_err
 
     def build_prefix_cache(
         self, observation: model.Observation
@@ -808,6 +823,27 @@ class Pi0(model.BaseModel):
             return data.get("action_valid_steps"), data.get("action_loss_mask")
         return None, None
 
+    def _resolve_sft_dim_weights(
+        self, target_dim: int, device: torch.device
+    ) -> torch.Tensor | None:
+        dim_w = getattr(self, "sft_action_dim_weights", None)
+        if dim_w is None:
+            return None
+        if not isinstance(dim_w, torch.Tensor):
+            dim_w = torch.as_tensor(dim_w, dtype=torch.float32)
+        dim_w = dim_w.reshape(-1)
+        if dim_w.device != device or dim_w.dtype != torch.float32:
+            dim_w = dim_w.to(device=device, dtype=torch.float32)
+            self.sft_action_dim_weights = dim_w
+        if dim_w.numel() == target_dim:
+            return dim_w
+        if dim_w.numel() < target_dim:
+            pad = torch.ones(
+                target_dim - dim_w.numel(), device=device, dtype=torch.float32
+            )
+            return torch.cat([dim_w, pad], dim=0)
+        return dim_w[:target_dim]
+
     def _reduce_sft_loss(
         self,
         per_element_loss: torch.Tensor,
@@ -816,53 +852,153 @@ class Pi0(model.BaseModel):
         action_valid_steps: torch.Tensor | None = None,
         action_loss_mask: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        """Mean flow-matching MSE, optionally restricted to chunk/valid horizon steps.
-
-        ``per_element_loss`` is ``[B, action_horizon, action_dim]``. DAgger
-        matches the old OpenPI wrapper by dropping padded action dims and
-        unexecuted horizon steps before the mean.
-        """
-        if use_action_chunk_loss:
-            horizon = (
-                self.action_chunk
-                if self.action_chunk is not None
-                else per_element_loss.shape[1]
-            )
-            env_dim = (
-                self.action_env_dim
-                if self.action_env_dim is not None
-                else per_element_loss.shape[-1]
-            )
+        """Mean flow-matching MSE, optionally restricted/weighted on active dims & valid horizon steps."""
+        horizon = (
+            self.action_chunk
+            if (use_action_chunk_loss and self.action_chunk is not None)
+            else per_element_loss.shape[1]
+        )
+        slice_dim = bool(
+            use_action_chunk_loss or getattr(self, "slice_to_action_env_dim", False)
+        )
+        env_dim = (
+            self.action_env_dim
+            if (slice_dim and self.action_env_dim is not None)
+            else per_element_loss.shape[-1]
+        )
+        if horizon < per_element_loss.shape[1] or (
+            0 < env_dim < per_element_loss.shape[-1]
+        ):
             per_element_loss = per_element_loss[:, :horizon, :env_dim]
-        if getattr(self, "use_action_loss_mask", True) and (
-            action_loss_mask is not None or action_valid_steps is not None
+
+        use_mask = bool(getattr(self, "use_action_loss_mask", True))
+        eff_mask = action_loss_mask if use_mask else None
+        eff_valid = action_valid_steps if use_mask else None
+        if eff_mask is not None and eff_mask.shape[1] > per_element_loss.shape[1]:
+            eff_mask = eff_mask[:, : per_element_loss.shape[1]]
+
+        dim_w = self._resolve_sft_dim_weights(
+            per_element_loss.shape[-1], per_element_loss.device
+        )
+        tau = getattr(self, "horizon_decay_tau", None)
+        has_tau = tau is not None and float(tau) > 0.0
+
+        if (
+            eff_mask is not None
+            or eff_valid is not None
+            or dim_w is not None
+            or has_tau
         ):
             from rlinf.data.datasets.multi_source_lerobot_v3 import (
                 compute_masked_pi0_sft_loss,
             )
 
-            if (
-                action_loss_mask is not None
-                and action_loss_mask.shape[1] > per_element_loss.shape[1]
-            ):
-                action_loss_mask = action_loss_mask[:, : per_element_loss.shape[1]]
             return compute_masked_pi0_sft_loss(
                 per_element_loss,
-                action_valid_steps=action_valid_steps,
-                action_loss_mask=action_loss_mask,
+                action_valid_steps=eff_valid,
+                action_loss_mask=eff_mask,
+                dim_weights=dim_w,
+                horizon_decay_tau=tau,
             )
         return per_element_loss.mean()
+
+    def _reduce_sft_vel_loss(
+        self,
+        vel_sq_err: torch.Tensor,
+        use_action_chunk_loss: bool,
+        *,
+        action_valid_steps: torch.Tensor | None = None,
+        action_loss_mask: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """First-order velocity consistency MSE across adjacent valid horizon pairs."""
+        from rlinf.data.datasets.multi_source_lerobot_v3 import (
+            compute_masked_pi0_sft_loss,
+        )
+
+        full_h = vel_sq_err.shape[1] + 1
+        if (
+            use_action_chunk_loss
+            and self.action_chunk is not None
+            and self.action_chunk < full_h
+        ):
+            full_h = max(1, int(self.action_chunk))
+            vel_sq_err = vel_sq_err[:, : max(0, full_h - 1)]
+        if vel_sq_err.shape[1] == 0:
+            return vel_sq_err.sum() * 0.0
+
+        slice_dim = bool(
+            use_action_chunk_loss or getattr(self, "slice_to_action_env_dim", False)
+        )
+        eff_env_dim = (
+            int(self.action_env_dim)
+            if (slice_dim and self.action_env_dim is not None)
+            else int(vel_sq_err.shape[-1])
+        )
+        if not (0 < eff_env_dim <= vel_sq_err.shape[-1]):
+            eff_env_dim = int(vel_sq_err.shape[-1])
+
+        bsize = vel_sq_err.shape[0]
+        use_mask = bool(getattr(self, "use_action_loss_mask", True))
+        pair_mask: torch.Tensor | None = None
+        if use_mask and action_loss_mask is not None:
+            m = (
+                action_loss_mask.squeeze(-1)
+                if action_loss_mask.ndim == 3
+                else action_loss_mask
+            )
+            m_bool = m[:, :full_h].to(device=vel_sq_err.device) > 0
+            pair_mask = m_bool[:, :-1] & m_bool[:, 1:]
+        elif use_mask and action_valid_steps is not None:
+            vk = action_valid_steps.to(
+                device=vel_sq_err.device, dtype=torch.long
+            ).reshape(bsize)
+            m_bool = (
+                torch.arange(full_h, device=vel_sq_err.device, dtype=torch.long)[
+                    None, :
+                ]
+                < vk[:, None]
+            )
+            pair_mask = m_bool[:, :-1] & m_bool[:, 1:]
+
+        tau = getattr(self, "horizon_decay_tau", None)
+        w_time_pair: torch.Tensor | None = None
+        if tau is not None and float(tau) > 0.0:
+            w_time = torch.exp(
+                -torch.arange(full_h, device=vel_sq_err.device, dtype=torch.float32)
+                / float(tau)
+            )
+            w_time_pair = 0.5 * (w_time[:-1] + w_time[1:])
+
+        dim_w = self._resolve_sft_dim_weights(eff_env_dim, vel_sq_err.device)
+        return compute_masked_pi0_sft_loss(
+            vel_sq_err,
+            action_loss_mask=pair_mask,
+            action_env_dim=eff_env_dim,
+            dim_weights=dim_w,
+            time_weights=w_time_pair,
+        )
 
     def _sft_forward_with_rlt_prefix(
         self,
         observation: model.Observation,
         actions: torch.Tensor,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        *,
+        return_vel_sq_error: bool = False,
+    ) -> (
+        tuple[torch.Tensor, torch.Tensor, torch.Tensor]
+        | tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]
+    ):
         """Compute VLA loss while retaining the prefix hidden states for RLT."""
         batch_size = actions.shape[0]
         device = actions.device
 
-        observation = model.preprocess_observation(observation, train=True)
+        observation = model.preprocess_observation(
+            observation,
+            train=True,
+            non_wrist_crop_scale=getattr(self, "non_wrist_crop_scale", 0.95),
+            non_wrist_max_rot_deg=getattr(self, "non_wrist_max_rot_deg", 5.0),
+            color_jitter_bcs=getattr(self, "color_jitter_bcs", (0.3, 0.4, 0.5)),
+        )
         observation = model._observation_to_dtype(observation, self.embed_dtype)
         actions = actions.to(dtype=torch.float32)
         dtype = actions.dtype
@@ -900,7 +1036,12 @@ class Pi0(model.BaseModel):
         prefix_out, prefix_mask = self._select_rlt_prefix_embeddings(
             prefix_out.detach(), prefix_mask, observation.tokenized_prompt
         )
-        return loss, prefix_out, prefix_mask
+        if not return_vel_sq_error:
+            return loss, prefix_out, prefix_mask
+        vel_sq_err = torch.square(
+            (v_t[:, 1:] - v_t[:, :-1]) - (u_t[:, 1:] - u_t[:, :-1])
+        )
+        return loss, vel_sq_err, prefix_out, prefix_mask
 
     def sft_forward(
         self, data: Any, use_action_chunk_loss: bool = False, **kwargs
@@ -911,7 +1052,29 @@ class Pi0(model.BaseModel):
         valid_steps, loss_mask = self._extract_sft_action_masks(data)
         observation = self._observation_to_device(observation)
         actions = self._actions_to_device(actions)
+        vel_w = float(getattr(self, "vel_loss_weight", 0.0) or 0.0)
         if not self.rlt_cfg.use_rlt:
+            if vel_w > 0.0:
+                per_element_loss, vel_sq_err = self.compute_loss(
+                    observation, actions, train=True, return_vel_sq_error=True
+                )
+                pos_loss = self._reduce_sft_loss(
+                    per_element_loss,
+                    use_action_chunk_loss,
+                    action_valid_steps=valid_steps,
+                    action_loss_mask=loss_mask,
+                )
+                vel_loss = self._reduce_sft_vel_loss(
+                    vel_sq_err,
+                    use_action_chunk_loss,
+                    action_valid_steps=valid_steps,
+                    action_loss_mask=loss_mask,
+                )
+                return {
+                    "loss": pos_loss + vel_w * vel_loss,
+                    "sft_pos_loss": pos_loss.detach(),
+                    "sft_vel_loss": vel_loss.detach(),
+                }
             per_element_loss = self.compute_loss(observation, actions, train=True)
             return self._reduce_sft_loss(
                 per_element_loss,
@@ -919,6 +1082,34 @@ class Pi0(model.BaseModel):
                 action_valid_steps=valid_steps,
                 action_loss_mask=loss_mask,
             )
+
+        if vel_w > 0.0:
+            per_element_loss, vel_sq_err, prefix_output, prefix_mask = (
+                self._sft_forward_with_rlt_prefix(
+                    observation, actions, return_vel_sq_error=True
+                )
+            )
+            pos_loss = self._reduce_sft_loss(
+                per_element_loss,
+                use_action_chunk_loss,
+                action_valid_steps=valid_steps,
+                action_loss_mask=loss_mask,
+            )
+            vel_loss = self._reduce_sft_vel_loss(
+                vel_sq_err,
+                use_action_chunk_loss,
+                action_valid_steps=valid_steps,
+                action_loss_mask=loss_mask,
+            )
+            vla_loss = pos_loss + vel_w * vel_loss
+            rlt_loss, _ = self._rlt_forward(prefix_output, prefix_mask)
+            return {
+                "loss": rlt_loss + self.rlt_cfg.rlt_alpha * vla_loss,
+                "vla_loss": vla_loss,
+                "rlt_loss": rlt_loss,
+                "sft_pos_loss": pos_loss.detach(),
+                "sft_vel_loss": vel_loss.detach(),
+            }
 
         per_element_loss, prefix_output, prefix_mask = (
             self._sft_forward_with_rlt_prefix(observation, actions)
