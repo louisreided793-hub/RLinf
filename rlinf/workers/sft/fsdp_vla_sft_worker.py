@@ -23,7 +23,7 @@ from rlinf.config import SupportedModel
 from rlinf.data.datasets.common.epoch import forward_set_epoch
 from rlinf.models.embodiment.base_policy import ForwardType
 from rlinf.utils.utils import get_rng_state, seed_everything, set_rng_state
-from rlinf.workers.sft.fsdp_sft_worker import FSDPSftWorker
+from rlinf.workers.sft.fsdp_sft_worker import FSDPSftWorker, use_async_metrics
 
 
 def _is_openpi_resumable_dataloader(data_loader: Any) -> bool:
@@ -108,14 +108,19 @@ class FSDPVlaSftWorker(FSDPSftWorker):
         else:
             loss = output["loss"]
 
-        step_metrics = {"loss": loss.detach().item()}
+        async_metrics = use_async_metrics()
+        step_metrics: dict[str, Any] = {
+            "loss": loss.detach() if async_metrics else loss.detach().item()
+        }
         if isinstance(output, dict):
             for key, value in output.items():
                 if key == "loss":
                     continue
                 if torch.is_tensor(value):
                     if value.numel() == 1:
-                        step_metrics[key] = value.detach().item()
+                        step_metrics[key] = (
+                            value.detach() if async_metrics else value.detach().item()
+                        )
                 elif isinstance(value, (float, int)):
                     step_metrics[key] = value
         return loss, step_metrics
@@ -141,7 +146,12 @@ class FSDPVlaSftWorker(FSDPSftWorker):
             loader_offset = int(
                 loader_state.get("_rlinf_data_iter_offset", worker_offset)
             )
-            iter_offset = loader_offset if loader_offset > 0 else worker_offset
+            # When background prefetch is active, loader_state may be ahead by
+            # the prefetch queue depth; worker_offset tracks exact consumed batches.
+            if getattr(self, "_prefetch_q", None) is not None:
+                iter_offset = worker_offset
+            else:
+                iter_offset = loader_offset if loader_offset > 0 else worker_offset
             state = {
                 **loader_state,
                 "_rlinf_data_epoch": int(self._data_epoch),
@@ -173,6 +183,9 @@ class FSDPVlaSftWorker(FSDPSftWorker):
 
     def _load_data_checkpoint(self, load_path: str) -> None:
         """Restore data order before the RNG state used by the next model forward."""
+        stop_prefetch = getattr(self, "_stop_prefetch", None)
+        if callable(stop_prefetch):
+            stop_prefetch()
         is_stateful = isinstance(self.data_loader, StatefulDataLoader)
         is_openpi = _is_openpi_resumable_dataloader(self.data_loader)
         if not (is_stateful or is_openpi):

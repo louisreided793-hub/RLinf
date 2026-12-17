@@ -110,7 +110,8 @@ class FSDPModelManager:
         Worker.torch_platform.set_device(int(os.environ["LOCAL_RANK"]))
         self.device = Worker.torch_platform.current_device()
 
-        self._device_mesh = create_device_mesh(world_size)
+        sharding_strategy = cfg.get("fsdp_config", {}).get("sharding_strategy", None)
+        self._device_mesh = create_device_mesh(world_size, sharding_strategy)
         self._dp_group = gradient_reduction_group(self._device_mesh)
 
         self._strategy = FSDPStrategyBase.create(
@@ -456,7 +457,7 @@ class FSDPModelManager:
         self._strategy.onload_optimizer(self.optimizer, device_id)
         self.is_optimizer_offloaded = False
 
-    def optimizer_step(self) -> tuple[float, list[float]]:
+    def optimizer_step(self) -> tuple[Union[float, torch.Tensor], list[float]]:
         """
         Perform optimizer step using its optimizer, lr_scheduler and grad_scaler.
 
@@ -469,7 +470,22 @@ class FSDPModelManager:
             model=self.model,
         )
 
-        if not torch.isfinite(torch.as_tensor(grad_norm)):
+        nosync_clip = os.environ.get("RLINF_NOSYNC_CLIP", "1") != "0"
+        if (
+            nosync_clip
+            and torch.is_tensor(grad_norm)
+            and grad_norm.is_cuda
+            and not self.grad_scaler.is_enabled()
+            and self.optimizer.defaults.get("fused")
+        ):
+            # Zero-sync non-finite skip via fused AdamW's native GPU found_inf path:
+            # when grad_norm is inf/nan, found_inf=1.0 leaves params, moments, and step unchanged.
+            self.optimizer.found_inf = (~torch.isfinite(grad_norm)).to(torch.float32)
+            try:
+                self.grad_scaler.step(optimizer=self.optimizer)
+            finally:
+                del self.optimizer.found_inf
+        elif not torch.isfinite(torch.as_tensor(grad_norm)):
             self._logger.warning(
                 f"[FSDP] Non-finite grad norm {grad_norm} detected. Skipping optimizer step."
             )
@@ -614,13 +630,19 @@ class FSDPModelManager:
             model, use_fp32_master_params=use_fp32_master_params
         )
 
-        # Fused AdamW avoids a large foreach temp buffer during optimizer warmup
-        # for NO_SHARD models. Sharded scalar parameters cannot use this path.
+        # Enable fused AdamW on CUDA across all FSDP sharding strategies (including
+        # shard_grad_op / hybrid_shard_zero2) whenever GradScaler is disabled.
+        grad_scaler_enabled = (
+            self.grad_scaler.is_enabled()
+            if hasattr(self, "grad_scaler")
+            else bool(
+                self._cfg.fsdp_config.get("grad_scaler", {}).get("enabled", False)
+            )
+        )
         all_params = [p for group in param_groups for p in group["params"]]
         use_fused_adamw = (
             not use_fp32_master_params
-            and self._cfg.fsdp_config.get("sharding_strategy", "full_shard")
-            == "no_shard"
+            and not grad_scaler_enabled
             and Worker.torch_device_type == "cuda"
             and Worker.torch_platform.is_available()
             and not any(p.dim() == 0 for p in all_params)

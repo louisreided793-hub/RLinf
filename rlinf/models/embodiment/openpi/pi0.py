@@ -21,6 +21,7 @@ subclasses (eval / RL / DAgger / DSRL) inherit this module.
 
 from __future__ import annotations
 
+import os
 from types import SimpleNamespace
 from typing import Any, Sequence
 
@@ -34,6 +35,58 @@ from rlinf.models.embodiment.openpi.modules import gemma, model, pointnet, sigli
 from rlinf.models.embodiment.openpi.modules.utils import _str_to_dtype
 from rlinf.models.embodiment.openpi.pi0_config import Pi0Config
 from rlinf.models.embodiment.openpi.rlt_config import OpenPiPytorchRLTConfig
+
+
+def _use_fused_siglip(policy: Any) -> bool:
+    """Return whether 3-camera SigLIP batch fusion is enabled.
+
+    Env ``RLINF_FUSED_SIGLIP`` (``"0"`` / ``"1"``) overrides ``policy.config.fused_siglip``
+    so Phase 1 bit-parity checks can toggle fusion cleanly without YAML edits.
+    """
+    env_val = os.environ.get("RLINF_FUSED_SIGLIP")
+    if env_val is not None and env_val != "":
+        return env_val.strip().lower() not in ("0", "false", "no", "off")
+    cfg = getattr(policy, "config", None)
+    return bool(getattr(cfg, "fused_siglip", True))
+
+
+def _sample_beta_time(
+    batch_size: int, device: torch.device, dtype: torch.dtype
+) -> torch.Tensor:
+    """Sample flow-matching timestep from Beta(1.5, 1.0) without blocking CUDA sync.
+
+    Preserves the exact CPU RNG stream and numerical values of the original
+    ``Beta(1.5, 1.0).sample((B,)).to(device=device, dtype=dtype)`` while using
+    pinned memory + ``non_blocking=True`` DMA on CUDA devices.
+    """
+    t = (
+        torch.distributions.Beta(torch.tensor(1.5), torch.tensor(1.0))
+        .sample((batch_size,))
+        .to(dtype=dtype)
+    )
+    if device.type == "cuda":
+        t = t.pin_memory().to(device=device, non_blocking=True)
+    else:
+        t = t.to(device=device)
+    return t * 0.999 + 0.001
+
+
+def _move_tensor_nosync(
+    x: Any, device: torch.device, *, dtype: torch.dtype | None = None
+) -> Any:
+    """Move a tensor to ``device`` asynchronously via pinned memory when CPU->CUDA."""
+    if not isinstance(x, torch.Tensor):
+        return x
+    if x.device == device:
+        return x.to(dtype=dtype) if (dtype is not None and x.dtype != dtype) else x
+    if x.device.type == "cpu" and device.type == "cuda":
+        if not x.is_pinned():
+            x = x.pin_memory()
+        x = x.to(device=device, non_blocking=True)
+        return x.to(dtype=dtype) if (dtype is not None and x.dtype != dtype) else x
+    if dtype is not None:
+        return x.to(device=device, dtype=dtype)
+    return x.to(device=device)
 
 
 def make_attn_mask(input_mask: torch.Tensor, mask_ar: torch.Tensor) -> torch.Tensor:
@@ -213,7 +266,6 @@ class Pi0(model.BaseModel):
         """
         tokens = []
         input_mask = []
-        ar_mask = []
 
         # Embed images through SigLIP in IMAGE_KEYS order (not dict iteration
         # order). Official OpenPI preprocess rebuilds cameras this way, then
@@ -236,32 +288,52 @@ class Pi0(model.BaseModel):
                     ]
                 ).tolist()
                 current_only_by_camera = dict(zip(history_names, current_only))
-        for name in image_names:
-            image_mask = obs.image_masks[name]
-            if self._config.short_memory:
-                image_tokens, _ = self.img(
-                    obs.images[name],
-                    frame_mask=image_mask,
-                    time_offsets=obs.history_time_offsets,
-                    current_only=current_only_by_camera.get(name),
-                )
-                image_mask = image_mask[:, -1]
-            else:
-                image_tokens, _ = self.img(obs.images[name])
-            tokens.append(image_tokens)
 
-            # Image tokens use bidirectional attention
-            input_mask.append(
-                einops.repeat(image_mask, "b -> b s", s=image_tokens.shape[1])
-            )
-            ar_mask += [False] * image_tokens.shape[1]
+        can_fuse_siglip = (
+            not self._config.short_memory
+            and len(image_names) > 1
+            and _use_fused_siglip(self)
+            and len({obs.images[name].shape[1:] for name in image_names}) == 1
+            and len({obs.images[name].dtype for name in image_names}) == 1
+        )
+        if can_fuse_siglip:
+            split_sizes = [obs.images[name].shape[0] for name in image_names]
+            stacked_images = torch.cat([obs.images[name] for name in image_names], dim=0)
+            all_image_tokens, _ = self.img(stacked_images)
+            for name, image_tokens in zip(
+                image_names, all_image_tokens.split(split_sizes, dim=0), strict=True
+            ):
+                image_mask = obs.image_masks[name]
+                tokens.append(image_tokens)
+                # Image tokens use bidirectional attention
+                input_mask.append(
+                    image_mask[:, None].expand(-1, image_tokens.shape[1])
+                )
+        else:
+            for name in image_names:
+                image_mask = obs.image_masks[name]
+                if self._config.short_memory:
+                    image_tokens, _ = self.img(
+                        obs.images[name],
+                        frame_mask=image_mask,
+                        time_offsets=obs.history_time_offsets,
+                        current_only=current_only_by_camera.get(name),
+                    )
+                    image_mask = image_mask[:, -1]
+                else:
+                    image_tokens, _ = self.img(obs.images[name])
+                tokens.append(image_tokens)
+
+                # Image tokens use bidirectional attention
+                input_mask.append(
+                    image_mask[:, None].expand(-1, image_tokens.shape[1])
+                )
 
         # Add language tokens
         if obs.tokenized_prompt is not None:
             tokenized_inputs = self.llm.embed(obs.tokenized_prompt)
             tokens.append(tokenized_inputs)
             input_mask.append(obs.tokenized_prompt_mask)
-            ar_mask += [False] * tokenized_inputs.shape[1]
 
         # Add point cloud tokens
         if self.pcd and obs.pcd_xyz is not None:
@@ -280,11 +352,10 @@ class Pi0(model.BaseModel):
                     pcd_tokens.shape[:2], dtype=torch.bool, device=pcd_tokens.device
                 )
             )
-            ar_mask += [False] * pcd_tokens.shape[1]
 
         tokens = torch.cat(tokens, dim=1)
         input_mask = torch.cat(input_mask, dim=1)
-        ar_mask = torch.tensor(ar_mask, device=tokens.device)
+        ar_mask = torch.zeros(tokens.shape[1], dtype=torch.bool, device=tokens.device)
         return tokens, input_mask, ar_mask
 
     def embed_suffix(
@@ -366,14 +437,9 @@ class Pi0(model.BaseModel):
         tokens = torch.cat(tokens, dim=1)
         input_mask = torch.cat(input_mask, dim=1)
 
-        # Build ar_mask with correct length matching input_mask.shape[1]
-        ar_mask = torch.zeros(
-            input_mask.shape[1], dtype=torch.bool, device=tokens.device
-        )
-        if not self.pi05:
-            ar_mask[:2] = True
-        else:
-            ar_mask[0] = True
+        # Build ar_mask with correct length matching input_mask.shape[1] (pure GPU, 0 sync)
+        n_ar = 1 if self.pi05 else 2
+        ar_mask = torch.arange(input_mask.shape[1], device=tokens.device) < n_ar
 
         return tokens, input_mask, ar_mask, adarms_cond
 
@@ -421,12 +487,7 @@ class Pi0(model.BaseModel):
         else:
             noise = noise.to(dtype=dtype)
         if time is None:
-            time = (
-                torch.distributions.Beta(torch.tensor(1.5), torch.tensor(1.0))
-                .sample((B,))
-                .to(device=device, dtype=dtype)
-            )
-            time = time * 0.999 + 0.001
+            time = _sample_beta_time(B, device=device, dtype=dtype)
         else:
             time = time.to(dtype=dtype)
         time_expanded = time[:, None, None]
@@ -655,6 +716,7 @@ class Pi0(model.BaseModel):
             action_dim=self.action_dim,
             action_env_dim=self.action_env_dim,
             config_name=config_name,
+            fused_siglip=True,
         )
         self.rlt_cfg = rlt_cfg or OpenPiPytorchRLTConfig()
         if self.rlt_cfg.use_rlt:
@@ -786,7 +848,7 @@ class Pi0(model.BaseModel):
         device = self.device
 
         def _move(x):
-            return x.to(device) if isinstance(x, torch.Tensor) else x
+            return _move_tensor_nosync(x, device)
 
         return model.Observation(
             images={k: _move(v) for k, v in observation.images.items()},
@@ -809,7 +871,7 @@ class Pi0(model.BaseModel):
                 f"got {tuple(actions.shape)}."
             )
         if actions.shape[-1] == self.action_dim:
-            return actions.to(device=self.device, dtype=torch.float32)
+            return _move_tensor_nosync(actions, self.device, dtype=torch.float32)
         raise ValueError(
             "SFT actions must arrive normalized + padded to the model action "
             f"dim {self.action_dim}; got last dim {actions.shape[-1]}."
@@ -833,7 +895,7 @@ class Pi0(model.BaseModel):
             dim_w = torch.as_tensor(dim_w, dtype=torch.float32)
         dim_w = dim_w.reshape(-1)
         if dim_w.device != device or dim_w.dtype != torch.float32:
-            dim_w = dim_w.to(device=device, dtype=torch.float32)
+            dim_w = _move_tensor_nosync(dim_w, device, dtype=torch.float32)
             self.sft_action_dim_weights = dim_w
         if dim_w.numel() == target_dim:
             return dim_w
@@ -946,11 +1008,11 @@ class Pi0(model.BaseModel):
                 if action_loss_mask.ndim == 3
                 else action_loss_mask
             )
-            m_bool = m[:, :full_h].to(device=vel_sq_err.device) > 0
+            m_bool = _move_tensor_nosync(m[:, :full_h], vel_sq_err.device) > 0
             pair_mask = m_bool[:, :-1] & m_bool[:, 1:]
         elif use_mask and action_valid_steps is not None:
-            vk = action_valid_steps.to(
-                device=vel_sq_err.device, dtype=torch.long
+            vk = _move_tensor_nosync(
+                action_valid_steps, vel_sq_err.device, dtype=torch.long
             ).reshape(bsize)
             m_bool = (
                 torch.arange(full_h, device=vel_sq_err.device, dtype=torch.long)[
@@ -1004,12 +1066,7 @@ class Pi0(model.BaseModel):
         dtype = actions.dtype
 
         noise = torch.randn(actions.shape, device=device, dtype=dtype)
-        time = (
-            torch.distributions.Beta(torch.tensor(1.5), torch.tensor(1.0))
-            .sample((batch_size,))
-            .to(device=device, dtype=dtype)
-        )
-        time = time * 0.999 + 0.001
+        time = _sample_beta_time(batch_size, device=device, dtype=dtype)
         time_expanded = time[:, None, None]
         x_t = time_expanded * noise + (1 - time_expanded) * actions
         u_t = noise - actions
@@ -1052,6 +1109,10 @@ class Pi0(model.BaseModel):
         valid_steps, loss_mask = self._extract_sft_action_masks(data)
         observation = self._observation_to_device(observation)
         actions = self._actions_to_device(actions)
+        if valid_steps is not None:
+            valid_steps = _move_tensor_nosync(valid_steps, actions.device)
+        if loss_mask is not None:
+            loss_mask = _move_tensor_nosync(loss_mask, actions.device)
         vel_w = float(getattr(self, "vel_loss_weight", 0.0) or 0.0)
         if not self.rlt_cfg.use_rlt:
             if vel_w > 0.0:

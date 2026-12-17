@@ -351,7 +351,7 @@ class FSDPStrategy(FSDPStrategyBase):
         self,
         model: FSDP,
         norm_type: Union[float, int] = 2.0,
-    ) -> float:
+    ) -> Union[float, torch.Tensor]:
         """
         Clip the gradients of the model parameters to a maximum norm specified in the configuration.
 
@@ -370,13 +370,15 @@ class FSDPStrategy(FSDPStrategyBase):
         if all_handles is None:
             raise RuntimeError("Expected FSDP root module with `_all_handles`.")
 
+        nosync_clip = os.environ.get("RLINF_NOSYNC_CLIP", "1") != "0"
         all_no_shard = all(not handle.uses_sharded_strategy for handle in all_handles)
         if all_no_shard:
-            return (
-                torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm, norm_type)
-                .cpu()
-                .item()
+            total_norm = torch.nn.utils.clip_grad_norm_(
+                model.parameters(), max_norm, norm_type
             )
+            if nosync_clip:
+                return total_norm
+            return float(total_norm.cpu().item())
         sharded_params_set, nonsharded_params_set = set(), set()
         sharded_params, nonsharded_params = [], []
         grads = []
@@ -412,10 +414,12 @@ class FSDPStrategy(FSDPStrategyBase):
                 nonsharded_params.append(p)
                 if p.grad is not None:
                     grads.append(p.grad)
+        # Construct zero tensor directly on GPU to avoid CPU->GPU sync copy.
+        _zero = lambda: torch.zeros((), device=device, dtype=torch.float32)
         local_sharded_norm = get_grad_norm_for_mixed_precision(
             sharded_params,
             norm_type,
-            torch.tensor(0.0, device=device, dtype=torch.float32),
+            _zero(),
             device,
         )
         if debug_nan_checks and not torch.isfinite(local_sharded_norm):
@@ -427,7 +431,7 @@ class FSDPStrategy(FSDPStrategyBase):
             get_grad_norm_for_mixed_precision(
                 nonsharded_params,
                 norm_type,
-                torch.tensor(0.0, device=device, dtype=torch.float32),
+                _zero(),
                 device,
             )
             if nonsharded_params
@@ -474,13 +478,33 @@ class FSDPStrategy(FSDPStrategyBase):
                 f"contain non-finite values (count={nonfinite_grad_count})."
             )
 
+        if nosync_clip:
+            # Pure-GPU zero-sync clipping: avoid total_norm.item() host sync and
+            # scale all gradients unconditionally in one fused foreach kernel per
+            # (device, dtype) group. Matches torch.nn.utils.clip_grad_norm_ math
+            # (clip_coef = clamp(max_norm / (total_norm + 1e-6), max=1.0));
+            # returns the 0-D GPU tensor so optimizer_step skips non-finite steps
+            # via fused AdamW's found_inf without CPU sync.
+            clip_coef = torch.clamp(max_norm / (total_norm + 1e-6), max=1.0)
+            groups: dict[tuple[torch.device, torch.dtype], list[torch.Tensor]] = {}
+            for g in grads:
+                groups.setdefault((g.device, g.dtype), []).append(g)
+            for (dev, dt), gs in groups.items():
+                coef = (
+                    clip_coef
+                    if (clip_coef.device == dev and clip_coef.dtype == dt)
+                    else clip_coef.to(device=dev, dtype=dt)
+                )
+                torch._foreach_mul_(gs, coef)
+            return total_norm
+
         grad_norm = float(total_norm.item())
 
         # Only apply clipping when the total norm exceeds the maximum allowed norm.
         # This avoids unnecessary scaling and potential numerical issues for very small norms.
         if grad_norm == 0.0 or grad_norm <= max_norm:
             return grad_norm
-        clip_coef = max_norm / total_norm
+        clip_coef = max_norm / (total_norm + 1e-6)
         clip_coef = torch.clamp(clip_coef, max=1.0)
         for g in grads:
             g.mul_(clip_coef.to(device=g.device, dtype=g.dtype))

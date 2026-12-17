@@ -103,6 +103,11 @@ class SFTRunner:
                     run_time_exceeded=False,
                 )
 
+                stop_at_step = self.cfg.runner.get("stop_at_step", None)
+                stop_after_log = bool(stop_at_step) and self.global_step >= int(
+                    stop_at_step
+                )
+
                 if save_model:
                     self._save_checkpoint()
 
@@ -126,16 +131,23 @@ class SFTRunner:
             merged_actor_metrics = {}
             # get the merged actor metrics from all ranks
             for metrics in actor_metrics:
-                for k, v in metrics.items():
+                for k, v in (metrics or {}).items():
                     if k not in merged_actor_metrics:
                         merged_actor_metrics[k] = v
+            metrics_step = merged_actor_metrics.pop("_metrics_step", None)
             training_metrics = {
                 f"train/{k}": v for k, v in merged_actor_metrics.items()
             }
             self.metric_logger.log(time_metrics, _step)
-            self.metric_logger.log(training_metrics, _step)
+            if training_metrics:
+                self.metric_logger.log(
+                    training_metrics,
+                    int(metrics_step) if metrics_step is not None else _step,
+                )
+            if save_model:
+                self._flush_train_metrics()
 
-            logging_metrics = time_metrics
+            logging_metrics = dict(time_metrics)
             logging_metrics.update(training_metrics)
 
             if eval_model:
@@ -145,8 +157,10 @@ class SFTRunner:
 
             global_pbar.set_postfix(logging_metrics, refresh=False)
             global_pbar.update(1)
-            if should_stop:
+            if should_stop or stop_after_log:
                 break
+
+        self._flush_train_metrics()
 
         if self.early_stop is not None and self.early_stop.best_val_acc > 0:
             logger.info(
@@ -176,6 +190,22 @@ class SFTRunner:
 
         logger.info(f"Eval metrics: {evaluate_metrics}")
         self.metric_logger.finish()
+
+    def _flush_train_metrics(self) -> None:
+        """Flush and log any pending 1-step-delayed async training metrics."""
+        if not hasattr(self.actor, "flush_train_metrics"):
+            return
+        flushed_metrics = self.actor.flush_train_metrics().wait()
+        last = {}
+        for metrics in flushed_metrics:
+            for k, v in (metrics or {}).items():
+                last.setdefault(k, v)
+        if last and "_metrics_step" in last:
+            last_step = int(last.pop("_metrics_step"))
+            if last:
+                self.metric_logger.log(
+                    {f"train/{k}": v for k, v in last.items()}, last_step
+                )
 
     def _save_checkpoint(self, is_best: bool = False) -> None:
         checkpoint_root = os.path.join(

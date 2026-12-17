@@ -1,0 +1,53 @@
+defaults:
+  - fsdp
+  - _self_
+
+# Coarse-grained FSDP1 configuration for full-FP32-master-weight Pi0.5 SFT
+# (`actor.model.precision: fp32`):
+#   - 2D HSDP (`hybrid_shard_zero2`): intra-node NVLink ZeRO-2 sharding +
+#     inter-node replicate all-reduce (1/8 shard size).
+#   - Coarse transformer layer wrapping (`Block`, `Encoder1DBlock`) eliminates
+#     the 74 standalone 1D `RMSNorm` wrappers + `Encoder`/`Embedder`/`SigLIPViT`
+#     wrappers from `openpi_fsdp.yaml`, cutting FSDP collectives by ~2.8x and
+#     leaving zero FSDP hooks inside `Block.forward` or `Encoder1DBlock.forward`
+#     (required for per-block `torch.compile` / CUDA Graphs).
+#   - Only the 4 external FP32 action/time projections (`action_*proj`,
+#     `*time_mlp_*`) and `img.stem` retain FP32 FSDP mixed precision so
+#     `Pi0.compute_loss` FP32 inputs match cleanly and pass `validate_fsdp_cfg`.
+strategy: "fsdp"
+sharding_strategy: "hybrid_shard_zero2"
+backward_prefetch: "pre"
+use_orig_params: True
+
+wrap_policy:
+  transformer_layer_cls_to_wrap:
+    - Block
+    - Encoder1DBlock
+
+mixed_precision:
+  param_dtype: bf16
+  reduce_dtype: fp32
+  buffer_dtype: fp32
+  cast_forward_inputs: false
+  cast_root_forward_inputs: false
+
+wrappers:
+  projections:
+    module_names: ["action_*proj", "*time_mlp_*"]
+  vision_embedding:
+    module_names: [img.stem]
+
+mixed_precision_policies:
+  fp32:
+    param_dtype: fp32
+    reduce_dtype: fp32
+    buffer_dtype: fp32
+  fp32_preserve_inputs:
+    param_dtype: fp32
+    reduce_dtype: fp32
+    buffer_dtype: fp32
+    cast_forward_inputs: false
+
+mixed_precision_rules:
+  projections: fp32
+  vision_embedding: fp32_preserve_inputs

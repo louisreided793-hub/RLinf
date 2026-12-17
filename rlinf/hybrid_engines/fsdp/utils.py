@@ -28,6 +28,7 @@
 
 import functools
 import math
+import os
 import warnings
 from enum import Enum
 from typing import ContextManager, Iterable, Optional, Union
@@ -65,8 +66,10 @@ class FSDPVersion(str, Enum):
     FSDP2 = "fsdp2"
 
 
-def create_device_mesh(world_size: int) -> DeviceMesh:
-    """Build the 1-D device mesh that FSDP shards over.
+def create_device_mesh(
+    world_size: int, sharding_strategy: Optional[str] = None
+) -> DeviceMesh:
+    """Build the 1-D or 2-D device mesh that FSDP shards over.
 
     The default process group is created here rather than left to
     ``init_device_mesh``. When no default group exists, ``init_device_mesh``
@@ -77,11 +80,18 @@ def create_device_mesh(world_size: int) -> DeviceMesh:
     shorter than the timeout RLinf applies to its own inter-worker groups, and
     none can be raised from the outside.
 
+    For hybrid sharding strategies (``hybrid_shard``, ``hybrid_shard_zero2``),
+    constructs a 2-D mesh ``(world_size // shard_size, shard_size)`` with
+    ``mesh_dim_names=("replicate", "fsdp")`` where dim 0 replicates across nodes
+    and dim 1 shards within a node (using ``RLINF_HSDP_SHARD_SIZE`` or
+    ``NODE_LOCAL_WORLD_SIZE``, defaulting to ``min(world_size, 8)`` when unset).
+
     Args:
         world_size (int): Number of ranks participating in FSDP.
+        sharding_strategy (Optional[str]): Configured FSDP sharding strategy.
 
     Returns:
-        DeviceMesh: A 1-D mesh over ``world_size`` ranks named ``fsdp``.
+        DeviceMesh: A 1-D ``("fsdp",)`` or 2-D ``("replicate", "fsdp")`` mesh.
     """
     if torch.distributed.is_initialized():
         get_logger().warning(
@@ -93,6 +103,28 @@ def create_device_mesh(world_size: int) -> DeviceMesh:
         # No backend is passed, so torch still resolves the per-device backend
         # it would have picked on its own; only the timeout changes.
         torch.distributed.init_process_group(timeout=Cluster.get_collective_timeout())
+
+    normalized_strategy = (
+        str(sharding_strategy).strip().lower().replace("-", "_")
+        if sharding_strategy is not None
+        else None
+    )
+    if normalized_strategy in ("hybrid_shard", "hybrid_shard_zero2"):
+        explicit_shard = os.environ.get("RLINF_HSDP_SHARD_SIZE")
+        if explicit_shard:
+            shard_size = int(explicit_shard)
+        else:
+            local_env = os.environ.get("NODE_LOCAL_WORLD_SIZE")
+            shard_size = int(local_env) if local_env else min(world_size, 8)
+        assert shard_size > 0 and world_size % shard_size == 0, (
+            f"world_size ({world_size}) must be divisible by HSDP shard size ({shard_size})."
+        )
+        return init_device_mesh(
+            Worker.torch_device_type,
+            mesh_shape=(world_size // shard_size, shard_size),
+            mesh_dim_names=("replicate", "fsdp"),
+        )
+
     return init_device_mesh(
         Worker.torch_device_type, mesh_shape=(world_size,), mesh_dim_names=["fsdp"]
     )
@@ -894,16 +926,24 @@ def get_grad_norm_for_mixed_precision(
     if len(params_with_grad) == 0:
         # Reuse a tensor for zero to avoid a GPU sync
         return zero
-    grads = [param.grad.detach().to(torch.float32) for param in params_with_grad]
-    # Compute the gradient norm in FP32, where we treat the gradients as a
-    # single vector
+    grads = [
+        param.grad.detach()
+        if param.grad.dtype == torch.float32
+        else param.grad.detach().to(torch.float32)
+        for param in params_with_grad
+    ]
+    # Compute the gradient norm in FP32 via fused multi-tensor kernels per device
+    # (zero CPU-GPU sync, single kernel launch instead of per-parameter loops).
+    grads_by_device: dict[torch.device, list[torch.Tensor]] = {}
+    for grad in grads:
+        grads_by_device.setdefault(grad.device, []).append(grad)
+    per_tensor_norms = []
+    for dev_grads in grads_by_device.values():
+        norms = torch._foreach_norm(dev_grads, norm_type)
+        for n in norms:
+            per_tensor_norms.append(n if n.device == device else n.to(device=device))
     grad_norm = torch.linalg.vector_norm(
-        torch.stack(
-            [
-                torch.linalg.vector_norm(grad, norm_type, dtype=torch.float32)
-                for grad in grads
-            ],
-        ),
+        torch.stack(per_tensor_norms),
         norm_type,
         dtype=torch.float32,
     )
@@ -915,7 +955,7 @@ def get_sharding_strategy(strategy_str: str) -> ShardingStrategy:
     Get FSDP sharding strategy from string.
 
     Args:
-        strategy_str (str): The sharding strategy as a string. Can be "full_shard", "shard_grad_op", "hybrid_shard", or "no_shard".
+        strategy_str (str): The sharding strategy as a string. Can be "full_shard", "shard_grad_op", "hybrid_shard", "hybrid_shard_zero2", or "no_shard".
 
     Returns:
         ShardingStrategy: The corresponding ShardingStrategy enum value.
@@ -924,6 +964,7 @@ def get_sharding_strategy(strategy_str: str) -> ShardingStrategy:
         "full_shard": ShardingStrategy.FULL_SHARD,
         "shard_grad_op": ShardingStrategy.SHARD_GRAD_OP,
         "hybrid_shard": ShardingStrategy.HYBRID_SHARD,
+        "hybrid_shard_zero2": ShardingStrategy._HYBRID_SHARD_ZERO2,
         "no_shard": ShardingStrategy.NO_SHARD,
     }
     assert strategy_str in SHARDING_STRATEGIES, (

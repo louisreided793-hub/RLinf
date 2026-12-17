@@ -52,6 +52,7 @@ _is_small_overlay_path() {
 }
 
 export SHM_GARY_ROOT="${SHM_GARY_ROOT:-/dev/shm/gary_h100}"
+export SHM_GARY_DATA_ROOT="${SHM_GARY_DATA_ROOT:-${SHM_GARY_ROOT}/data}"
 if _is_small_overlay_path "${OPENPI_DATA_HOME:-}"; then unset OPENPI_DATA_HOME; fi
 if _is_small_overlay_path "${HF_HOME:-}"; then unset HF_HOME; fi
 for _cache_var in TMPDIR XDG_CACHE_HOME HF_DATASETS_CACHE RLINF_HF_PARQUET_CACHE_DIR TORCH_HOME TRITON_CACHE_DIR TORCHINDUCTOR_CACHE_DIR JAX_COMPILATION_CACHE_DIR WANDB_DIR WANDB_CACHE_DIR RAY_TEMP_DIR RAY_SPILL_DIR; do
@@ -77,6 +78,7 @@ export WANDB_CACHE_DIR="${WANDB_CACHE_DIR:-${SHM_GARY_ROOT}/wandb_cache}"
 export WANDB_MODE="${WANDB_MODE:-offline}"
 export HF_HUB_OFFLINE="${HF_HUB_OFFLINE:-1}"
 export TORCH_ALLOW_TF32_CUBLAS_OVERRIDE=1
+ulimit -n 1048576 2>/dev/null || true
 
 # 8x 400Gb/s NDR InfiniBand GPUDirect RDMA + eth0 socket bootstrap
 export NCCL_IB_DISABLE="${NCCL_IB_DISABLE:-0}"

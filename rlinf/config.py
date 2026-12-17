@@ -561,10 +561,17 @@ def validate_fsdp_cfg(cfg: DictConfig) -> DictConfig:
             )
             assert sharding == "no_shard" or (
                 cfg.fsdp_config.strategy == "fsdp"
-                and sharding in ("shard_grad_op", "full_shard")
+                and sharding
+                in (
+                    "shard_grad_op",
+                    "full_shard",
+                    "hybrid_shard",
+                    "hybrid_shard_zero2",
+                )
             ), (
                 "openpi sharded training requires actor.fsdp_config.strategy='fsdp' "
-                "and sharding_strategy in ['shard_grad_op', 'full_shard']; "
+                "and sharding_strategy in ['shard_grad_op', 'full_shard', "
+                "'hybrid_shard', 'hybrid_shard_zero2']; "
                 f"got strategy={cfg.fsdp_config.strategy!r}, "
                 f"sharding_strategy={cfg.fsdp_config.sharding_strategy!r}."
             )

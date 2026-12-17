@@ -397,7 +397,7 @@ class Attention(nn.Module):
             masked_logits = torch.where(
                 mask_for_logits,
                 logits,
-                torch.tensor(big_neg, dtype=logits.dtype, device=logits.device),
+                torch.full((), big_neg, dtype=logits.dtype, device=logits.device),
             )
             probs = F.softmax(masked_logits, dim=-1).to(dtype)
             encoded = torch.einsum("BKGTS,BSKH->BTKGH", probs, v_r.to(dtype))
@@ -450,7 +450,11 @@ class FeedForward(nn.Module):
             )
         ff_gate = torch.matmul(x, self.w_gating[0].to(dtype))
         ff1 = torch.matmul(x, self.w_gating[1].to(dtype))
-        activations = gelu_glu(ff_gate, ff1)
+        activations = (
+            F.gelu(ff_gate) * ff1
+            if torch.compiler.is_compiling()
+            else gelu_glu(ff_gate, ff1)
+        )
         outputs = torch.matmul(activations, self.w_linear.to(dtype))
         return outputs
 
@@ -766,6 +770,8 @@ _apply_rope_compiled = torch.compile(_apply_rope_eager)
 def _apply_rope(
     x: torch.Tensor, *, positions: torch.Tensor, max_wavelength: float = 10000.0
 ) -> torch.Tensor:
+    if torch.compiler.is_compiling():
+        return _apply_rope_eager(x, positions=positions, max_wavelength=max_wavelength)
     fn = _apply_rope_compiled if torch_compile_enabled() else _apply_rope_eager
     return fn(x, positions=positions, max_wavelength=max_wavelength)
 
@@ -779,6 +785,8 @@ _fused_gated_residual_compiled = torch.compile(_fused_gated_residual_eager)
 
 
 def _fused_gated_residual(x, y, gate):
+    if torch.compiler.is_compiling():
+        return _fused_gated_residual_eager(x, y, gate)
     fn = (
         _fused_gated_residual_compiled
         if torch_compile_enabled()

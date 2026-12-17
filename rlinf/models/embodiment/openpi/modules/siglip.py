@@ -428,7 +428,7 @@ class MAPHead(nn.Module):
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         B = x.shape[0]
         probe = self.probe.expand(B, -1, -1)
-        x, _ = self.attn(probe, x, x)
+        x, _ = self.attn(probe, x, x, need_weights=False)
         y = self.norm(x)
         x = x + self.mlp(y)
         return x[:, 0]

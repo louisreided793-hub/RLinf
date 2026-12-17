@@ -34,22 +34,12 @@ _DEFAULT_VIDEO_DECODER_CACHE_SIZE = max(
 _DEFAULT_VIDEO_SEEK_MODE = os.environ.get("TIANJI_VIDEO_SEEK_MODE", "approximate")
 
 
-@lru_cache(maxsize=_DEFAULT_VIDEO_DECODER_CACHE_SIZE)
 def _video_decoder(path: Path):
-    from torchcodec.decoders import VideoDecoder
-
-    # L0_v2 has 600 MP4 files (200 episodes x 3 camera views). Caching 640 CPU
-    # decoders per spawned worker (~1.8 GB RSS/worker on 1.8 TiB H100 nodes)
-    # keeps all episode decoders warm under global random shuffle.
-    # Verified on LoopSim 30 fps CFR H.264 exports (GOP=30): seek_mode="approximate"
-    # matches seek_mode="exact" bit-for-bit (max_abs_pixel_diff == 0) without
-    # scanning ~20k container packets on open.
-    return VideoDecoder(
-        str(path),
-        device="cpu",
-        num_ffmpeg_threads=1,
-        seek_mode=_DEFAULT_VIDEO_SEEK_MODE,
+    from rlinf.data.datasets.multi_source_lerobot_v3 import (
+        _get_torchcodec_decoder,
     )
+
+    return _get_torchcodec_decoder(path)
 
 
 def _resolve_node_local_hf_cache_dir() -> str | None:

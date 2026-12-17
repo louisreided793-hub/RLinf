@@ -29,6 +29,8 @@ Provides:
 from __future__ import annotations
 
 import argparse
+import ctypes
+import gc
 import json
 import os
 import shutil
@@ -103,15 +105,254 @@ def _resolve_use_weighted_frame_indices(
 
 
 def _resolve_video_decoder_cache_size(default: int = 64, minimum: int = 12) -> int:
-    """Resolve per-worker PyAV container LRU limit from ``TIANJI_VIDEO_DECODER_CACHE_SIZE``.
+    """Resolve per-worker video decoder LRU limit from ``TIANJI_VIDEO_DECODER_CACHE_SIZE``.
 
     On Johor H100 nodes (6 workers/GPU x 8 GPUs = 48 workers/node with 1.8 TiB RAM), setting
     ``TIANJI_VIDEO_DECODER_CACHE_SIZE=256..3600`` avoids ``/vePFS`` MP4 re-open thrashing.
     """
-    raw = os.environ.get("TIANJI_VIDEO_DECODER_CACHE_SIZE", "64").strip()
+    raw = os.environ.get("TIANJI_VIDEO_DECODER_CACHE_SIZE", "").strip()
     if not raw:
         return max(minimum, int(default))
     return max(minimum, int(raw))
+
+
+def _resolve_video_decoder_trim_every(default: int = 64) -> int:
+    """Resolve eviction interval for ``gc.collect() + libc.malloc_trim(0)`` (0 disables)."""
+    raw = os.environ.get("TIANJI_VIDEO_DECODER_TRIM_EVERY", "").strip()
+    if not raw:
+        return max(0, int(default))
+    return max(0, int(raw))
+
+
+_LIBC_HANDLE: Any = None
+_LIBC_LOAD_FAILED: bool = False
+
+
+def _trim_glibc_heap() -> bool:
+    """Reclaim native FFmpeg/TorchCodec/PyAV arena memory via ``gc.collect()`` + ``malloc_trim(0)``.
+
+    Safe no-op on non-glibc platforms (macOS, musl, Windows).
+    """
+    global _LIBC_HANDLE, _LIBC_LOAD_FAILED
+    gc.collect()
+    if _LIBC_LOAD_FAILED:
+        return False
+    try:
+        if _LIBC_HANDLE is None:
+            _LIBC_HANDLE = ctypes.CDLL("libc.so.6")
+        _LIBC_HANDLE.malloc_trim(0)
+        return True
+    except Exception:
+        _LIBC_LOAD_FAILED = True
+        return False
+
+
+class _DecoderLRUCache:
+    """Per-process bounded LRU cache for video decoders with throttled glibc ``malloc_trim(0)``."""
+
+    def __init__(
+        self,
+        maxsize: int,
+        *,
+        trim_every: int | None = None,
+        close_fn: Callable[[Any], None] | None = None,
+    ):
+        self.maxsize: int = max(1, int(maxsize))
+        self.trim_every: int = (
+            _resolve_video_decoder_trim_every(default=64)
+            if trim_every is None
+            else max(0, int(trim_every))
+        )
+        self._close_fn = close_fn
+        self._pid: int = -1
+        self._cache: OrderedDict[Any, Any] = OrderedDict()
+        self.evictions: int = 0
+        self.trims: int = 0
+
+    def _ensure_pid(self) -> None:
+        pid = os.getpid()
+        if self._pid != pid:
+            self._cache.clear()
+            self._pid = pid
+            self.evictions = 0
+            self.trims = 0
+
+    def get_or_open(self, key: Any, factory: Callable[[], Any]) -> Any:
+        self._ensure_pid()
+        hit = self._cache.get(key)
+        if hit is not None:
+            self._cache.move_to_end(key)
+            return hit
+        entry = factory()
+        self._cache[key] = entry
+        while len(self._cache) > self.maxsize:
+            _, evicted = self._cache.popitem(last=False)
+            if self._close_fn is not None:
+                try:
+                    self._close_fn(evicted)
+                except Exception:
+                    pass
+            del evicted
+            self.evictions += 1
+            if self.trim_every > 0 and self.evictions % self.trim_every == 0:
+                _trim_glibc_heap()
+                self.trims += 1
+        return entry
+
+    def clear(self) -> None:
+        if self._close_fn is not None:
+            for entry in self._cache.values():
+                try:
+                    self._close_fn(entry)
+                except Exception:
+                    pass
+        self._cache.clear()
+
+    def __len__(self) -> int:
+        self._ensure_pid()
+        return len(self._cache)
+
+    def __getstate__(self) -> dict[str, Any]:
+        return {
+            "maxsize": self.maxsize,
+            "trim_every": self.trim_every,
+            "_close_fn": self._close_fn,
+        }
+
+    def __setstate__(self, state: dict[str, Any]) -> None:
+        self.maxsize = int(state["maxsize"])
+        self.trim_every = int(state["trim_every"])
+        self._close_fn = state.get("_close_fn")
+        self._pid = -1
+        self._cache = OrderedDict()
+        self.evictions = 0
+        self.trims = 0
+
+
+_TORCHCODEC_DECODER_CACHE: _DecoderLRUCache | None = None
+
+
+def _get_torchcodec_decoder_cache() -> _DecoderLRUCache:
+    global _TORCHCODEC_DECODER_CACHE
+    if _TORCHCODEC_DECODER_CACHE is None:
+        _TORCHCODEC_DECODER_CACHE = _DecoderLRUCache(
+            maxsize=_resolve_video_decoder_cache_size(default=640, minimum=12),
+            trim_every=_resolve_video_decoder_trim_every(default=64),
+        )
+    return _TORCHCODEC_DECODER_CACHE
+
+
+def _get_torchcodec_decoder(mp4_path: Path) -> Any:
+    from torchcodec.decoders import VideoDecoder
+
+    seek_mode = os.environ.get("TIANJI_VIDEO_SEEK_MODE", "approximate")
+    cache = _get_torchcodec_decoder_cache()
+    return cache.get_or_open(
+        mp4_path,
+        lambda: VideoDecoder(
+            str(mp4_path),
+            device="cpu",
+            num_ffmpeg_threads=1,
+            seek_mode=seek_mode,
+        ),
+    )
+
+
+def _close_av_container(container: Any) -> None:
+    container.close()
+
+
+class _ArrowListColumnAccessor:
+    """Zero-copy per-chunk NumPy accessor over an Arrow ``ChunkedArray`` of list/fixed-size-list rows.
+
+    Eliminates per-item ``pa.Table.slice`` + ``pc.list_flatten`` overhead while staying backed
+    by the OS-shared Arrow memory map (no private per-worker dense copy).
+    """
+
+    def __init__(self, chunked_array: pa.ChunkedArray):
+        self._chunk_ends: list[int] = []
+        # Each tuple: (kind, chunk_start, vals_or_chunk, offsets_or_none, fixed_width, base_elem)
+        # kind: 0 = FixedSizeListArray, 1 = ListArray/LargeListArray, 2 = generic fallback
+        self._chunks: list[tuple[int, int, Any, np.ndarray | None, int, int]] = []
+        cursor = 0
+        for chunk in chunked_array.chunks:
+            n = len(chunk)
+            if n == 0:
+                continue
+            ctype = chunk.type
+            if pa.types.is_fixed_size_list(ctype):
+                w = int(ctype.list_size)
+                vals = chunk.values.to_numpy(zero_copy_only=False)
+                base_elem = int(chunk.offset) * w
+                self._chunks.append((0, cursor, vals, None, w, base_elem))
+            elif pa.types.is_list(ctype) or pa.types.is_large_list(ctype):
+                offs = chunk.offsets.to_numpy(zero_copy_only=False)
+                vals = chunk.values.to_numpy(zero_copy_only=False)
+                self._chunks.append((1, cursor, vals, offs, 0, 0))
+            else:
+                self._chunks.append((2, cursor, chunk, None, 0, 0))
+            cursor += n
+            self._chunk_ends.append(cursor)
+        self._total_len = cursor
+
+    def read_row_float32(self, row_idx: int) -> np.ndarray:
+        ci = bisect_right(self._chunk_ends, row_idx)
+        kind, c_start, vals, offs, w, base_elem = self._chunks[ci]
+        loc = row_idx - c_start
+        if kind == 0:
+            s = base_elem + loc * w
+            return np.asarray(vals[s : s + w], dtype=np.float32).copy()
+        if kind == 1:
+            assert offs is not None
+            return np.asarray(vals[int(offs[loc]) : int(offs[loc + 1])], dtype=np.float32).copy()
+        return np.asarray(vals[loc].values.to_numpy(), dtype=np.float32).copy()
+
+    def read_slice_flat_float32(self, start_idx: int, end_idx: int) -> np.ndarray:
+        if end_idx <= start_idx:
+            return np.empty((0,), dtype=np.float32)
+        ci = bisect_right(self._chunk_ends, start_idx)
+        c_end = self._chunk_ends[ci]
+        # Fast path (~99.99% of calls): entire [start_idx, end_idx) resides inside one Arrow chunk
+        if end_idx <= c_end:
+            kind, c_start, vals, offs, w, base_elem = self._chunks[ci]
+            loc0 = start_idx - c_start
+            loc1 = end_idx - c_start
+            if kind == 0:
+                s0 = base_elem + loc0 * w
+                s1 = base_elem + loc1 * w
+                return np.asarray(vals[s0:s1], dtype=np.float32).copy()
+            if kind == 1:
+                assert offs is not None
+                return np.asarray(vals[int(offs[loc0]) : int(offs[loc1])], dtype=np.float32).copy()
+            return np.asarray(
+                pc.list_flatten(vals.slice(loc0, loc1 - loc0)).to_numpy(), dtype=np.float32
+            ).copy()
+
+        # Rare cross-chunk horizon boundary
+        parts: list[np.ndarray] = []
+        pos = start_idx
+        while pos < end_idx:
+            ci = bisect_right(self._chunk_ends, pos)
+            c_end = self._chunk_ends[ci]
+            seg_end = min(end_idx, c_end)
+            kind, c_start, vals, offs, w, base_elem = self._chunks[ci]
+            loc0 = pos - c_start
+            loc1 = seg_end - c_start
+            if kind == 0:
+                s0 = base_elem + loc0 * w
+                s1 = base_elem + loc1 * w
+                parts.append(np.asarray(vals[s0:s1], dtype=np.float32))
+            elif kind == 1:
+                assert offs is not None
+                parts.append(np.asarray(vals[int(offs[loc0]) : int(offs[loc1])], dtype=np.float32))
+            else:
+                parts.append(
+                    np.asarray(
+                        pc.list_flatten(vals.slice(loc0, loc1 - loc0)).to_numpy(), dtype=np.float32
+                    )
+                )
+            pos = seg_end
+        return np.concatenate(parts, axis=0).astype(np.float32, copy=False)
 
 
 SMALL_ROOTFS_THRESHOLD_BYTES: int = 100 * (1 << 30)  # 100 GiB (H100 /dev/vdb overlay is ~59 GiB)
@@ -1073,9 +1314,60 @@ class _SingleV3ShardDataset(Dataset[dict[str, Any]]):
         else:
             self._valid_indices = None
 
-        self._pid = -1
+        self._mask_lut: np.ndarray = (
+            np.arange(self.horizon, dtype=np.int64)[None, :]
+            < np.arange(self.horizon + 1, dtype=np.int64)[:, None]
+        )
+
+        # Lazily bound per-PID zero-copy Arrow column views (omitted on pickle for spawned workers)
+        self._view_pid: int = -1
+        self._state_accessor: _ArrowListColumnAccessor | None = None
+        self._action_accessor: _ArrowListColumnAccessor | None = None
+        self._task_indices: np.ndarray | None = None
+        self._timestamps: np.ndarray | None = None
+        self._frame_indices: np.ndarray | None = None
+
         self._max_av_cache = _resolve_video_decoder_cache_size(default=64, minimum=12)
-        self._av_cache: OrderedDict[Path, Any] = OrderedDict()
+        self._av_cache = _DecoderLRUCache(
+            maxsize=self._max_av_cache,
+            trim_every=_resolve_video_decoder_trim_every(default=64),
+            close_fn=_close_av_container,
+        )
+
+    def __getstate__(self) -> dict[str, Any]:
+        state = self.__dict__.copy()
+        state["_view_pid"] = -1
+        state["_state_accessor"] = None
+        state["_action_accessor"] = None
+        state["_task_indices"] = None
+        state["_timestamps"] = None
+        state["_frame_indices"] = None
+        return state
+
+    def _ensure_fast_views(self) -> None:
+        pid = os.getpid()
+        if self._view_pid == pid and self._state_accessor is not None:
+            return
+        tbl = self.rows.data
+        self._state_accessor = _ArrowListColumnAccessor(tbl.column(self.state_key))
+        self._action_accessor = _ArrowListColumnAccessor(tbl.column(self.action_key))
+        self._task_indices = np.asarray(
+            tbl.column("task_index").to_numpy(zero_copy_only=False), dtype=np.int64
+        )
+        if self.has_timestamp:
+            self._timestamps = np.asarray(
+                tbl.column("timestamp").to_numpy(zero_copy_only=False), dtype=np.float64
+            )
+            self._frame_indices = None
+        elif self.has_frame_index:
+            self._timestamps = None
+            self._frame_indices = np.asarray(
+                tbl.column("frame_index").to_numpy(zero_copy_only=False), dtype=np.int64
+            )
+        else:
+            self._timestamps = None
+            self._frame_indices = None
+        self._view_pid = pid
 
     def __len__(self) -> int:
         return (
@@ -1104,30 +1396,24 @@ class _SingleV3ShardDataset(Dataset[dict[str, Any]]):
     ) -> np.ndarray:
         time_in_file = float(from_ts) + float(rel_ts)
         try:
-            from rlinf.data.datasets.openpi import (
-                tianji_sft_data_loader as tianji_loader,
-            )
+            try:
+                from rlinf.data.datasets.openpi import (
+                    tianji_sft_data_loader as tianji_loader,
+                )
 
-            decoder = tianji_loader._video_decoder(mp4_path)
+                decoder_fn = tianji_loader._video_decoder
+            except ImportError:
+                decoder_fn = _get_torchcodec_decoder
+            decoder = decoder_fn(mp4_path)
             frame_idx = round(time_in_file * decoder.metadata.average_fps)
             arr = decoder[frame_idx]
             return arr.numpy() if hasattr(arr, "numpy") else np.asarray(arr)
         except ImportError:
             import av
 
-            pid = os.getpid()
-            if self._pid != pid:
-                self._av_cache.clear()
-                self._pid = pid
-            container = self._av_cache.get(mp4_path)
-            if container is not None:
-                self._av_cache.move_to_end(mp4_path)
-            else:
-                container = av.open(str(mp4_path))
-                self._av_cache[mp4_path] = container
-                while len(self._av_cache) > self._max_av_cache:
-                    _, old_c = self._av_cache.popitem(last=False)
-                    old_c.close()
+            container = self._av_cache.get_or_open(
+                mp4_path, lambda: av.open(str(mp4_path))
+            )
             stream = container.streams.video[0]
             tb = (
                 float(stream.time_base)
@@ -1161,6 +1447,11 @@ class _SingleV3ShardDataset(Dataset[dict[str, Any]]):
     def __getitem__(self, index: int) -> dict[str, Any]:
         if not 0 <= index < len(self):
             raise IndexError(index)
+        self._ensure_fast_views()
+        assert self._state_accessor is not None
+        assert self._action_accessor is not None
+        assert self._task_indices is not None
+
         raw_index = (
             int(self._valid_indices[index])
             if self._valid_indices is not None
@@ -1177,17 +1468,10 @@ class _SingleV3ShardDataset(Dataset[dict[str, Any]]):
                 if len(invalid_rel) > 0:
                     end = max(raw_index + 1, raw_index + int(invalid_rel[0]))
 
-        rows = self.rows[raw_index:end]
-        state = np.asarray(
-            rows[self.state_key][0].values.to_numpy(), dtype=np.float32
-        ).copy()
-        actions = (
-            np.asarray(
-                pc.list_flatten(rows[self.action_key]).to_numpy(), dtype=np.float32
-            )
-            .reshape(-1, JOINT_DIM)
-            .copy()
-        )
+        state = self._state_accessor.read_row_float32(raw_index)
+        actions = self._action_accessor.read_slice_flat_float32(
+            raw_index, end
+        ).reshape(-1, JOINT_DIM)
         if len(actions) < self.horizon:
             actions = np.pad(
                 actions, ((0, self.horizon - len(actions)), (0, 0)), mode="edge"
@@ -1200,10 +1484,9 @@ class _SingleV3ShardDataset(Dataset[dict[str, Any]]):
         )
         if valid_k < self.horizon:
             actions[valid_k:] = actions[valid_k - 1]
-        loss_mask = np.zeros((self.horizon,), dtype=np.bool_)
-        loss_mask[:valid_k] = True
+        loss_mask = self._mask_lut[valid_k].copy()
 
-        prompt_str = self.tasks[int(rows["task_index"][0].as_py())]
+        prompt_str = self.tasks[int(self._task_indices[raw_index])]
         result: dict[str, Any] = {
             "state": state,
             "actions": actions,
@@ -1214,10 +1497,10 @@ class _SingleV3ShardDataset(Dataset[dict[str, Any]]):
         }
 
         if self.decode_videos:
-            if self.has_timestamp:
-                rel_ts = float(rows["timestamp"][0].as_py())
-            elif self.has_frame_index:
-                rel_ts = float(rows["frame_index"][0].as_py()) / float(self.fps)
+            if self._timestamps is not None:
+                rel_ts = float(self._timestamps[raw_index])
+            elif self._frame_indices is not None:
+                rel_ts = float(self._frame_indices[raw_index]) / float(self.fps)
             else:
                 rel_ts = float(raw_index - int(ep["dataset_from_index"])) / float(
                     self.fps
@@ -1296,6 +1579,7 @@ class MultiSourceLeRobotV3Dataset(Dataset[dict[str, Any]]):
         self.horizon = self.datasets[0].horizon
         self.dataset_sizes = tuple(len(d) for d in self.datasets)
         self._cum = np.cumsum(self.dataset_sizes, dtype=np.int64)
+        self._last_item_mask: tuple[int, np.int64, np.ndarray] | None = None
 
     def __len__(self) -> int:
         return int(self._cum[-1])
@@ -1312,15 +1596,16 @@ class MultiSourceLeRobotV3Dataset(Dataset[dict[str, Any]]):
         ds_id, loc = self._locate(global_idx)
         shard = self.datasets[ds_id]
         valid_k = shard.get_valid_steps(loc)
-        mask = np.zeros((shard.horizon,), dtype=np.bool_)
-        mask[:valid_k] = True
-        return np.int64(valid_k), mask
+        return np.int64(valid_k), shard._mask_lut[valid_k].copy()
 
     def __getitem__(self, global_idx: int) -> dict[str, Any]:
         ds_id, loc = self._locate(global_idx)
         sample = self.datasets[ds_id][loc]
         loss_mask = sample["action_loss_mask"]
         valid_steps = sample["action_valid_steps"]
+        self._last_item_mask = (int(global_idx), valid_steps, loss_mask)
+        if not self.transforms:
+            return sample
         out: Mapping[str, Any] = sample
         for fn in self.transforms:
             out = fn(dict(out))
@@ -1345,7 +1630,15 @@ class MaskPreservingTransformedDataset(Dataset[dict[str, Any]]):
         return len(self._dataset)
 
     def __getitem__(self, index: int) -> dict[str, Any]:
-        out = dict(self._transformed[index])
+        raw_item = self._transformed[index]
+        out = raw_item if isinstance(raw_item, dict) else dict(raw_item)
+        if "action_valid_steps" in out and "action_loss_mask" in out:
+            return out
+        cached = getattr(self._dataset, "_last_item_mask", None)
+        if cached is not None and cached[0] == int(index):
+            out["action_valid_steps"] = cached[1]
+            out["action_loss_mask"] = cached[2]
+            return out
         valid_k, mask = self._dataset.get_action_mask(index)
         out["action_valid_steps"] = valid_k
         out["action_loss_mask"] = mask

@@ -14,6 +14,7 @@
 
 from __future__ import annotations
 
+import os
 from typing import Any
 
 from rlinf.config import torch_dtype_from_precision
@@ -55,10 +56,11 @@ def get_model(cfg: Any, torch_dtype: Any = None) -> Any:
     from rlinf.models.embodiment.openpi.pi0_config import Pi0Config
 
     model_cfg = cfg.openpi
-    set_torch_compile(
+    compile_enabled = (
         bool(OmegaConf.select(model_cfg, "torch_compile", default=True))
         and inductor_available()
     )
+    set_torch_compile(compile_enabled)
     # Existing Pi0.5 templates predate the explicit switch, so preserve their
     # behavior by default. Pi0 templates set this field to False explicitly.
     pi05 = bool(OmegaConf.select(cfg, "pi05", default=True))
@@ -347,6 +349,11 @@ def get_model(cfg: Any, torch_dtype: Any = None) -> Any:
 
     _freeze_after_load(model, task)
     _apply_openpi_param_dtypes(model, target_dtype)
+    if hasattr(model, "config"):
+        model.config.fused_siglip = bool(
+            OmegaConf.select(model_cfg, "fused_siglip", default=True)
+        )
+    _configure_block_compile(model, model_cfg, compile_enabled)
 
     n_params = sum(param.numel() for param in model.parameters())
     source = full_weights_path if full_weights_path is not None else safetensors_path
@@ -363,6 +370,84 @@ def get_model(cfg: Any, torch_dtype: Any = None) -> Any:
         action_chunk,
     )
     return model
+
+
+def _configure_block_compile(model, model_cfg, compile_enabled: bool) -> None:
+    """Optionally apply per-block ``torch.compile`` before FSDP wrapping.
+
+    When ``torch_compile: False`` (Phase 1 default), no blocks are compiled so
+    Phase 1 runs pure eager with zero compilation overhead. When
+    ``torch_compile: True`` and a block compile mode (``"reduce-overhead"`` or
+    ``"default"``) is requested via ``cfg.openpi.block_compile_mode``,
+    ``RLINF_BLOCK_COMPILE_MODE``, ``RLINF_COMPILE_MODE``, or
+    ``RLINF_COMPILE_BLOCKS=1``, each ``Block``, ``Encoder1DBlock``, and
+    ``RLTSelfAttentionLayer`` is compiled individually before FSDP wrapping.
+    """
+    import torch
+    from omegaconf import OmegaConf
+
+    no_cudnn_env = (
+        os.environ.get("RLINF_NO_CUDNN_SDP") == "1"
+        or os.environ.get("NO_CUDNN_SDP") == "1"
+    )
+    if not compile_enabled:
+        if no_cudnn_env and torch.cuda.is_available():
+            torch.backends.cuda.enable_cudnn_sdp(False)
+            logger.info("openpi: disabled cuDNN SDPA backend (NO_CUDNN_SDP=1)")
+        return
+
+    raw_mode = (
+        os.environ.get("RLINF_BLOCK_COMPILE_MODE")
+        or os.environ.get("RLINF_COMPILE_MODE")
+        or OmegaConf.select(model_cfg, "block_compile_mode", default=None)
+    )
+    if raw_mode is None and os.environ.get("RLINF_COMPILE_BLOCKS") == "1":
+        raw_mode = "default"
+    if raw_mode is None:
+        if no_cudnn_env and torch.cuda.is_available():
+            torch.backends.cuda.enable_cudnn_sdp(False)
+            logger.info("openpi: disabled cuDNN SDPA backend (NO_CUDNN_SDP=1)")
+        return
+
+    compile_mode = str(raw_mode).strip()
+    if compile_mode.lower() in ("", "none", "off", "false"):
+        if no_cudnn_env and torch.cuda.is_available():
+            torch.backends.cuda.enable_cudnn_sdp(False)
+            logger.info("openpi: disabled cuDNN SDPA backend (NO_CUDNN_SDP=1)")
+        return
+
+    if (compile_mode == "reduce-overhead" or no_cudnn_env) and torch.cuda.is_available():
+        torch.backends.cuda.enable_cudnn_sdp(False)
+        logger.info(
+            "openpi: disabled cuDNN SDPA backend (compile_mode=%r, NO_CUDNN_SDP=%s)",
+            compile_mode,
+            no_cudnn_env,
+        )
+
+    if compile_mode == "reduce-overhead":
+        from rlinf.models.embodiment.openpi.cg_fsdp_fix import (
+            install_cg_wait_unshard_fix,
+            install_fsdp_view_stream_fix,
+        )
+
+        cg_fix = os.environ.get("RLINF_CG_FSDP_FIX", "wait").strip().lower()
+        if cg_fix in ("1", "view"):
+            install_fsdp_view_stream_fix(logger)
+        elif cg_fix not in ("0", "false", "off", "none"):
+            install_cg_wait_unshard_fix(logger)
+        model._rlinf_cudagraph_blocks = True
+
+    block_names = {"Block", "Encoder1DBlock", "RLTSelfAttentionLayer"}
+    compiled_count = 0
+    for module in model.modules():
+        if type(module).__name__ in block_names:
+            module.forward = torch.compile(module.forward, mode=compile_mode)
+            compiled_count += 1
+    logger.info(
+        "openpi: torch.compile applied to %d transformer blocks (mode=%r)",
+        compiled_count,
+        compile_mode,
+    )
 
 
 def _freeze_after_load(model, task: str) -> None:

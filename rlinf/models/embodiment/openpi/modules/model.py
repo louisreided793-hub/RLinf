@@ -19,6 +19,7 @@ from __future__ import annotations
 import abc
 import dataclasses
 import logging
+import os
 from collections.abc import Mapping, Sequence
 from typing import Any
 
@@ -213,9 +214,86 @@ def _get_bt601_luma_weights(device: torch.device, dtype: torch.dtype) -> torch.T
     weights = _BT601_LUMA_CACHE.get(key)
     if weights is None:
         # Matches torchvision.transforms.functional.rgb_to_grayscale (BT.601).
-        weights = torch.tensor([0.2989, 0.5870, 0.1140], device=device, dtype=dtype)
+        cpu_w = torch.tensor([0.2989, 0.5870, 0.1140], dtype=dtype)
+        if device.type == "cuda":
+            weights = cpu_w.pin_memory().to(device=device, non_blocking=True)
+        else:
+            weights = cpu_w.to(device=device)
         _BT601_LUMA_CACHE[key] = weights
     return weights
+
+
+def _rotate_batch_nosync(resized: torch.Tensor, angles: Sequence[float]) -> torch.Tensor:
+    """Zero-sync batched rotation bit-identical to per-image ``TF.rotate(img, angle, fill=0)``.
+
+    Matches ``torchvision.transforms.functional.rotate`` with nearest-neighbor
+    interpolation, ``expand=False``, center rotation, and ``fill=0`` without
+    torchvision's per-image synchronous small-tensor H2D copies and boolean-mask
+    ``nonzero`` readbacks (which trigger 4 CUDA syncs per image).
+    """
+    from torchvision.transforms.functional import _get_inverse_affine_matrix
+
+    batch_size = resized.shape[0]
+    dev = resized.device
+    dtype = resized.dtype if torch.is_floating_point(resized) else torch.float32
+    h, w = resized.shape[-2], resized.shape[-1]
+
+    mats = [
+        _get_inverse_affine_matrix([0.0, 0.0], -float(a), [0.0, 0.0], 1.0, [0.0, 0.0])
+        for a in angles
+    ]
+    theta_all = torch.tensor(mats, dtype=dtype).reshape(batch_size, 1, 2, 3)
+    scale = torch.tensor([0.5 * w, 0.5 * h], dtype=dtype)
+    if dev.type == "cuda":
+        theta_all = theta_all.pin_memory().to(dev, non_blocking=True)
+        scale = scale.pin_memory().to(dev, non_blocking=True)
+
+    # Identical base grid to torchvision._gen_affine_grid
+    d = 0.5
+    base_grid = torch.empty(1, h, w, 3, dtype=dtype, device=dev)
+    x_grid = torch.linspace(-w * 0.5 + d, w * 0.5 + d - 1, steps=w, device=dev)
+    base_grid[..., 0].copy_(x_grid)
+    y_grid = torch.linspace(
+        -h * 0.5 + d, h * 0.5 + d - 1, steps=h, device=dev
+    ).unsqueeze_(-1)
+    base_grid[..., 1].copy_(y_grid)
+    base_grid[..., 2].fill_(1)
+    bg = base_grid.view(1, h * w, 3)
+
+    # Compute each image's grid with the same (1, H*W, 3) @ (1, 3, 2) bmm for bit-exact rounding
+    grids = []
+    for i in range(batch_size):
+        rescaled_theta = theta_all[i].transpose(1, 2) / scale
+        grids.append(bg.bmm(rescaled_theta).view(1, h, w, 2))
+
+    # Leading dims between batch and (C, H, W) (e.g., short-memory history frames) share the grid
+    lead = resized.shape[1:-3]
+    n_lead = 1
+    for k in lead:
+        n_lead *= int(k)
+    imgs = resized.reshape(batch_size * n_lead, resized.shape[-3], h, w)
+    grid = torch.cat(grids, dim=0)
+    if n_lead > 1:
+        grid = grid.repeat_interleave(n_lead, dim=0)
+
+    out_dtype = imgs.dtype
+    if imgs.dtype != grid.dtype:
+        imgs = imgs.to(grid.dtype)
+    mask = torch.ones((imgs.shape[0], 1, h, w), dtype=imgs.dtype, device=dev)
+    x = torch.cat((imgs, mask), dim=1)
+    x = tF.grid_sample(
+        x, grid, mode="nearest", padding_mode="zeros", align_corners=False
+    )
+    m = x[:, -1:, :, :]
+    x = x[:, :-1, :, :]
+    x = torch.where(
+        m.expand_as(x) < 0.5,
+        torch.zeros((), dtype=x.dtype, device=dev),
+        x,
+    )
+    if x.dtype != out_dtype:
+        x = x.to(out_dtype)
+    return x.reshape(resized.shape)
 
 
 def _apply_non_wrist_spatial_aug(
@@ -280,10 +358,19 @@ def _apply_non_wrist_spatial_aug(
         resized = chw_images
 
     if angles is not None:
-        rotated = torch.stack(
-            [TF.rotate(resized[i], angles[i], fill=0) for i in range(batch_size)],
-            dim=0,
+        nosync_env = os.environ.get("RLINF_AUG_NOSYNC")
+        use_nosync = (
+            resized.is_cuda
+            if (nosync_env is None or nosync_env == "")
+            else nosync_env.strip().lower() not in ("0", "false", "no", "off")
         )
+        if use_nosync:
+            rotated = _rotate_batch_nosync(resized, angles)
+        else:
+            rotated = torch.stack(
+                [TF.rotate(resized[i], angles[i], fill=0) for i in range(batch_size)],
+                dim=0,
+            )
     else:
         rotated = resized
     return rotated.movedim(-3, -1)
@@ -317,12 +404,20 @@ def _apply_batched_color_jitter(
             (batch_size, 3), dtype=torch.float32, generator=rng, device=rng_device
         )
         if u.device != image.device:
+            if u.device.type == "cpu" and image.device.type == "cuda":
+                u = u.pin_memory()
             u = u.to(device=image.device, non_blocking=True)
         b = (u[:, 0] * 2.0 - 1.0) * max(0.0, b_max)
         c = (u[:, 1] * 2.0 - 1.0) * max(0.0, c_max)
         s = (u[:, 2] * 2.0 - 1.0) * max(0.0, s_max)
     else:
-        f = factors.to(device=image.device, dtype=torch.float32, non_blocking=True)
+        f = factors
+        if f.device.type == "cpu" and image.device.type == "cuda":
+            f = f.to(dtype=torch.float32).pin_memory().to(
+                device=image.device, non_blocking=True
+            )
+        else:
+            f = f.to(device=image.device, dtype=torch.float32, non_blocking=True)
         b, c, s = f[:, 0], f[:, 1], f[:, 2]
 
     bcast_shape = (batch_size,) + (1,) * (image.ndim - 1)
