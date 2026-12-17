@@ -26,10 +26,13 @@ CONDA_SH="${CONDA_SH:-/vePFS/gary/miniconda3/etc/profile.d/conda.sh}"
 
 NUM_NODES="1"
 HEAD_IP_OVERRIDE=""
+CONFIG_NAME="${CONFIG_NAME:-tianji_stage1_v4_dagger_sft_openpi_pi05}"
 L0_DATA_PATH="${TIANJI_L0_DATA_PATH:-}"
 L0_WEIGHT="0.65"
 DAGGER_DATA_PATHS=()
 DAGGER_WEIGHT="0.35"
+ANCHOR_GRIPPER_QUANTILES="${ANCHOR_GRIPPER_QUANTILES:-}"
+USE_WEIGHTED_FRAME_INDICES="${USE_WEIGHTED_FRAME_INDICES:-}"
 FREEZE_NORM_STATS=""
 PRETRAINED_MODEL=""
 RUN_DIR=""
@@ -60,10 +63,15 @@ Usage:
 Options:
   -n, --nodes, --num-nodes <N> Number of 8xH100 nodes: 1 (8g), 2 (16g), or 3 (24g) (default: ${NUM_NODES})
   --head-ip <IP>               Ray head IP when --nodes > 1 (default: \$HEAD_IP or current node IP)
-  --l0 <DIR>                   Nominal L0_v2 pi05_subtask_v30 directory on /vePFS/gary/data
+  --config <CONFIG_NAME>       Hydra SFT config name under examples/sft/config (default: ${CONFIG_NAME})
+  --l0 <DIR>                   Nominal L0 pi05_subtask_*_v30 directory on /vePFS/gary/data
   --l0-weight <FLOAT>          L0 sampling weight (default: ${L0_WEIGHT})
-  --dagger <DIR>               DAgger pi05_subtask_v30 directory (repeatable; splits --dagger-weight)
+  --dagger <DIR>               DAgger pi05_*_v30 directory (repeatable; splits --dagger-weight)
   --dagger-weight <FLOAT>      Total DAgger sampling weight (default: ${DAGGER_WEIGHT})
+  --anchor-gripper-quantiles   Anchor gripper dims (7, 15) q01=0.0, q99=1.0 in mixture norm_stats (default: on for *stage1_v4*)
+  --no-anchor-gripper-quantiles Disable gripper quantile anchoring in mixture norm_stats
+  --use-weighted-frame-indices Weight per-shard norm_stats by meta/weighted_frame_indices.npy when present (default: on for *stage1_v4*)
+  --no-use-weighted-frame-indices Disable meta/weighted_frame_indices.npy weighting in mixture norm_stats
   --pretrained <DIR>           Override model_path (default: \$TIANJI_PI05_BASE_PATH = pi05_base_openpi)
   --freeze-norm-stats <JSON>   Freeze an existing norm_stats.json instead of recomputing mixture stats
   --run-dir <DIR>              Run output root (default: /vePFS/gary/runs/<timestamp>-tianji-pi05-dagger)
@@ -91,10 +99,15 @@ while [[ $# -gt 0 ]]; do
     case "$1" in
         -n|--nodes|--num-nodes) NUM_NODES="$2"; shift 2 ;;
         --head-ip) HEAD_IP_OVERRIDE="$2"; shift 2 ;;
+        --config) CONFIG_NAME="$2"; shift 2 ;;
         --l0) L0_DATA_PATH="$2"; shift 2 ;;
         --l0-weight) L0_WEIGHT="$2"; shift 2 ;;
         --dagger) DAGGER_DATA_PATHS+=("$2"); shift 2 ;;
         --dagger-weight) DAGGER_WEIGHT="$2"; shift 2 ;;
+        --anchor-gripper-quantiles) ANCHOR_GRIPPER_QUANTILES="1"; shift ;;
+        --no-anchor-gripper-quantiles) ANCHOR_GRIPPER_QUANTILES="0"; shift ;;
+        --use-weighted-frame-indices) USE_WEIGHTED_FRAME_INDICES="1"; shift ;;
+        --no-use-weighted-frame-indices) USE_WEIGHTED_FRAME_INDICES="0"; shift ;;
         --pretrained) PRETRAINED_MODEL="$2"; shift 2 ;;
         --freeze-norm-stats) FREEZE_NORM_STATS="$2"; shift 2 ;;
         --run-dir) RUN_DIR="$2"; shift 2 ;;
@@ -120,6 +133,22 @@ while [[ $# -gt 0 ]]; do
         *) EXTRA_HYDRA_ARGS+=("$1"); shift ;;
     esac
 done
+
+CONFIG_NAME="${CONFIG_NAME%.yaml}"
+if [[ -z "${ANCHOR_GRIPPER_QUANTILES}" ]]; then
+    if [[ "${CONFIG_NAME}" == *stage1_v4* ]]; then
+        ANCHOR_GRIPPER_QUANTILES="1"
+    else
+        ANCHOR_GRIPPER_QUANTILES="0"
+    fi
+fi
+if [[ -z "${USE_WEIGHTED_FRAME_INDICES}" ]]; then
+    if [[ "${CONFIG_NAME}" == *stage1_v4* ]]; then
+        USE_WEIGHTED_FRAME_INDICES="1"
+    else
+        USE_WEIGHTED_FRAME_INDICES="0"
+    fi
+fi
 
 if [[ -n "${HEAD_IP_OVERRIDE}" ]]; then
     export HEAD_IP="${HEAD_IP_OVERRIDE}"
@@ -216,14 +245,26 @@ PROMPTS_FILE="${RUN_DIR}/prompts.json"
 
 export_checkpoint_step() {
     local step_num="$1"
-    local exp_name="tianji_joint_dagger_sft_openpi_pi05"
-    local step_dir="${RUN_DIR}/${exp_name}/checkpoints/global_step_${step_num}"
-    if [[ ! -d "${step_dir}" ]]; then
-        step_dir="${RUN_DIR}/checkpoints/global_step_${step_num}"
-    fi
-    if [[ ! -d "${step_dir}" ]]; then
-        echo "[warn] Checkpoint directory not found for step ${step_num}: ${step_dir}" >&2
-        return 1
+    local required="${2:-0}"
+    local step_dir=""
+    local cand
+    for cand in \
+        "${RUN_DIR}/tianji_joint_sft_openpi_pi05/checkpoints/global_step_${step_num}" \
+        "${RUN_DIR}/tianji_joint_dagger_sft_openpi_pi05/checkpoints/global_step_${step_num}" \
+        "${RUN_DIR}/checkpoints/global_step_${step_num}" \
+        "${RUN_DIR}"/*/checkpoints/global_step_"${step_num}"
+    do
+        if [[ -d "${cand}" ]]; then
+            step_dir="${cand}"
+            break
+        fi
+    done
+    if [[ -z "${step_dir}" ]]; then
+        echo "[warn] Checkpoint directory not found for step ${step_num} under ${RUN_DIR}" >&2
+        if [[ "${required}" == "1" ]]; then
+            return 1
+        fi
+        return 0
     fi
     local export_dir="${RUN_DIR}/openpi_step_${step_num}"
     echo "[export] Converting ${step_dir} -> ${export_dir}"
@@ -246,7 +287,7 @@ export_checkpoint_step() {
 }
 
 if [[ -n "${EXPORT_ONLY_STEP}" ]]; then
-    export_checkpoint_step "${EXPORT_ONLY_STEP}"
+    export_checkpoint_step "${EXPORT_ONLY_STEP}" 1
     exit 0
 fi
 
@@ -305,20 +346,26 @@ for _ in "${DAGGER_DATA_PATHS[@]}"; do
     REQ_EXPERT_FLAGS+=("true")
 done
 
+NORM_STATS_CLI_ARGS=(
+    --dataset-dirs "${ALL_DIRS[@]}"
+    --dataset-weights "${ALL_WEIGHTS[@]}"
+    --require-expert-only-flags "${REQ_EXPERT_FLAGS[@]}"
+    --out-norm-stats "${NORM_STATS_FILE}"
+    --out-prompts "${PROMPTS_FILE}"
+)
+if [[ "${ANCHOR_GRIPPER_QUANTILES}" == "1" ]]; then
+    NORM_STATS_CLI_ARGS+=(--anchor-gripper-quantiles)
+fi
+if [[ "${USE_WEIGHTED_FRAME_INDICES}" == "1" ]]; then
+    NORM_STATS_CLI_ARGS+=(--use-weighted-frame-indices)
+fi
+
 if [[ -n "${FREEZE_NORM_STATS}" ]]; then
-    python "${RLINF_ROOT}/rlinf/data/datasets/multi_source_lerobot_v3.py" \
-        --dataset-dirs "${ALL_DIRS[@]}" \
-        --dataset-weights "${ALL_WEIGHTS[@]}" \
-        --out-norm-stats "${NORM_STATS_FILE}" \
-        --out-prompts "${PROMPTS_FILE}"
+    python "${RLINF_ROOT}/rlinf/data/datasets/multi_source_lerobot_v3.py" "${NORM_STATS_CLI_ARGS[@]}"
     cp -f "${FREEZE_NORM_STATS}" "${NORM_STATS_FILE}"
     echo "[norm_stats] Frozen norm_stats copied from ${FREEZE_NORM_STATS} -> ${NORM_STATS_FILE}"
 else
-    python "${RLINF_ROOT}/rlinf/data/datasets/multi_source_lerobot_v3.py" \
-        --dataset-dirs "${ALL_DIRS[@]}" \
-        --dataset-weights "${ALL_WEIGHTS[@]}" \
-        --out-norm-stats "${NORM_STATS_FILE}" \
-        --out-prompts "${PROMPTS_FILE}"
+    python "${RLINF_ROOT}/rlinf/data/datasets/multi_source_lerobot_v3.py" "${NORM_STATS_CLI_ARGS[@]}"
 fi
 
 HYDRA_DIRS="$(python -c "import json, sys; print(json.dumps(sys.argv[1:]))" "${ALL_DIRS[@]}")"
@@ -328,14 +375,17 @@ HYDRA_EXPERT="[$(IFS=,; echo "${REQ_EXPERT_FLAGS[*]}")]"
 export EMBODIED_PATH="${RLINF_ROOT}/examples/sft"
 export TIANJI_RUN_DIR="${RUN_DIR}"
 export TIANJI_L0_DATA_PATH="${L0_DATA_PATH}"
+export TIANJI_DAGGER_DATA_PATH="${DAGGER_DATA_PATHS[0]}"
 export TIANJI_SFT_DATA_PATH="${L0_DATA_PATH}"
 export TIANJI_SFT_NORM_STATS_PATH="${NORM_STATS_FILE}"
 
 echo "============================================================"
 echo "RLinf H100 Pi0.5 L0+DAgger Co-Training (${NUM_NODES} node(s) / ${WORLD_SIZE} GPUs)"
+echo "  Config       : ${CONFIG_NAME}"
 echo "  RAY_ADDRESS  : ${RAY_ADDRESS:-local}"
 echo "  Batch Size   : mbs=${MICRO_BATCH_SIZE}, gbs=${GLOBAL_BATCH_SIZE} (grad_accum=$(( GLOBAL_BATCH_SIZE / (WORLD_SIZE * MICRO_BATCH_SIZE) )))"
 echo "  FSDP Shard   : ${FSDP_SHARDING} | USE_SHM_DATA=${USE_SHM_DATA}"
+echo "  NormStats    : ${NORM_STATS_FILE} | anchor_gripper=${ANCHOR_GRIPPER_QUANTILES} | weighted_indices=${USE_WEIGHTED_FRAME_INDICES}"
 echo "  Compile/SDP  : TORCH_COMPILE=${TORCH_COMPILE} | RLINF_COMPILE_MODE=${RLINF_COMPILE_MODE:-none} | RLINF_CG_FSDP_FIX=${RLINF_CG_FSDP_FIX:-off} | RLINF_NO_CUDNN_SDP=${RLINF_NO_CUDNN_SDP:-0}"
 echo "  Inductor Dir : ${TORCHINDUCTOR_CACHE_DIR:-default}"
 echo "  Run Dir      : ${RUN_DIR}"
@@ -343,7 +393,7 @@ echo "============================================================"
 
 cd "${RLINF_ROOT}"
 python examples/sft/train_vla_sft.py \
-    --config-name tianji_joint_dagger_sft_openpi_pi05 \
+    --config-name "${CONFIG_NAME}" \
     "cluster.num_nodes=${NUM_NODES}" \
     "data.train_data_paths=${L0_DATA_PATH}" \
     "data.dataset_dirs=${HYDRA_DIRS}" \
@@ -360,7 +410,7 @@ python examples/sft/train_vla_sft.py \
     "runner.max_steps=${MAX_STEPS}" \
     "runner.save_interval=${SAVE_INTERVAL}" \
     "runner.logger.log_path=${RUN_DIR}" \
-    "${EXTRA_HYDRA_ARGS[@]}" \
+    ${EXTRA_HYDRA_ARGS[@]+"${EXTRA_HYDRA_ARGS[@]}"} \
     2>&1 | tee "${RUN_DIR}/run_embodiment.log"
 
-export_checkpoint_step "${MAX_STEPS}"
+export_checkpoint_step "${MAX_STEPS}" 0

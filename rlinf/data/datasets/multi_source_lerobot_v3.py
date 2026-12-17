@@ -844,6 +844,11 @@ def compute_rlinf_mixture_norm_stats(
                         ac_step[:, DELTA_MASK] -= st[:, DELTA_MASK]
                         rs_s.update(st)
                         rs_a.update(ac_step)
+        if rs_s._count == 0 or rs_a._count == 0:
+            raise ValueError(
+                f"No valid frames retained for norm_stats under {root} "
+                f"(require_expert_only={req_expert}, use_weighted_frame_indices={use_weighted_frame_indices})"
+            )
         state_rs.append(rs_s)
         act_rs.append(rs_a)
 
@@ -1777,6 +1782,17 @@ class RLinfWeightedMixtureSampler(Sampler[int]):
         return iter(rank_indices[start:])
 
 
+def _parse_bool_flag(val: str) -> bool:
+    norm = str(val).strip().lower()
+    if norm in ("1", "true", "yes", "on"):
+        return True
+    if norm in ("0", "false", "no", "off"):
+        return False
+    raise argparse.ArgumentTypeError(
+        f"Invalid boolean flag {val!r}; expected true/false (or 1/0)"
+    )
+
+
 def _main() -> None:
     ap = argparse.ArgumentParser(
         description="Compute weighted mixture norm_stats.json & prompts.json for RLinf Tianji Pi0.5 SFT."
@@ -1807,12 +1823,19 @@ def _main() -> None:
     ap.add_argument(
         "--use-weighted-frame-indices",
         action="store_true",
-        help="Weight per-dataset norm_stats by meta/weighted_frame_indices.npy when present",
+        help="Weight per-dataset norm_stats by meta/weighted_frame_indices.npy when present (uniform fallback if absent)",
     )
     ap.add_argument(
         "--anchor-gripper-quantiles",
         action="store_true",
         help="Anchor gripper dims (7, 15) quantiles to q01=0.0, q99=1.0 in state and actions",
+    )
+    ap.add_argument(
+        "--require-expert-only-flags",
+        nargs="+",
+        type=_parse_bool_flag,
+        default=None,
+        help="Optional per-dataset true/false flags matching --dataset-dirs (filter to expert sources 0, 2, 3)",
     )
     args = ap.parse_args()
 
@@ -1824,9 +1847,13 @@ def _main() -> None:
         horizon=args.horizon,
         use_weighted_frame_indices=args.use_weighted_frame_indices,
         anchor_gripper_quantiles=args.anchor_gripper_quantiles,
+        require_expert_only_flags=args.require_expert_only_flags,
     )
     print(
-        f"[multi_source_lerobot_v3] Wrote mixture norm_stats -> {args.out_norm_stats}",
+        f"[multi_source_lerobot_v3] Wrote mixture norm_stats -> {args.out_norm_stats} "
+        f"(weighted_indices={args.use_weighted_frame_indices}, "
+        f"anchor_gripper_quantiles={args.anchor_gripper_quantiles}, "
+        f"require_expert_only_flags={args.require_expert_only_flags})",
         flush=True,
     )
     if args.out_prompts is not None:

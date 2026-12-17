@@ -8,7 +8,7 @@
 
 defaults:
   - model/pi0_5@actor.model
-  - hybrid_engines/openpi_fsdp@actor.fsdp_config
+  - hybrid_engines/openpi_sft_fsdp@actor.fsdp_config
   - override hydra/job_logging: stdout
   - _self_
 
@@ -88,6 +88,7 @@ actor:
       discrete_state_input: True
       use_action_loss_mask: True
       torch_compile: False
+      fused_siglip: True
       use_rlt: False
 
   optim:
@@ -106,6 +107,7 @@ actor:
   fsdp_config:
     strategy: "fsdp"
     sharding_strategy: "shard_grad_op"
+    backward_prefetch: "pre"
     use_orig_params: True
     gradient_checkpointing: False
     mixed_precision:

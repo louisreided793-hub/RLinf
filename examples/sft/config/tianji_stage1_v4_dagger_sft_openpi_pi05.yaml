@@ -1,0 +1,151 @@
+# Tianji 16D Joint Pi0.5 SFT — Stage-1 v4 + DAgger Multi-Source Co-Training (HSDP + §8.3 Parity)
+#
+# Fresh Co-Training from pi05_base ($TIANJI_PI05_BASE_PATH) on weighted Stage-1 v4 L0 + DAgger
+# recovery mixture (default 0.65 L0 fine30 + 0.35 DAgger recovery, expert_only on DAgger shard).
+#
+# Native target: Johor 2x8 H100 80GB (`h100-0` + `h100-1`, 16 GPUs, 8x400Gb/s NDR InfiniBand):
+#   - mbs=8, gbs=256 (grad_accum=2), 60k steps = 15.36M samples (matches 120k @ gbs=128)
+#   - 2D HSDP (`hybrid_shard_zero2`) via `hybrid_engines/openpi_sft_fsdp@actor.fsdp_config`
+#   - Full Stage-1 v4 §8.3 optimizations:
+#       * `slice_to_action_env_dim: True`, `use_action_loss_mask: True`
+#       * `gripper_loss_weight: 2.0`, `action_span_weight_power: 0.5`, `horizon_decay_tau: 35.0`
+#       * `vel_loss_weight: 0.20`
+#       * Calibrated visual aug: `non_wrist_crop_scale: 0.985`, `non_wrist_max_rot_deg: 1.0`,
+#         `color_jitter_bcs: [0.15, 0.20, 0.25]`
+#       * Post-delta state micro-jitter: `data.state_noise_std: 0.004`, `data.state_noise_prob: 0.50`
+#       * `fused_siglip: True`, `torch_compile: False` (override via `TORCH_COMPILE=1`)
+#
+# Quickstart (2n16g with SHM data + Phase-2 compile):
+#   USE_SHM_DATA=1 TORCH_COMPILE=1 BLOCK_COMPILE_MODE=reduce-overhead NO_CUDNN_SDP=1 \
+#   bash /vePFS/gary/code/RLinf/scripts/run_johor_h100_dagger_sft.sh \
+#     --nodes 2 \
+#     --config tianji_stage1_v4_dagger_sft_openpi_pi05 \
+#     --l0 /vePFS/gary/data/toy_car_all4_stage1_v4_s_order_408_lerobot_v30/pi05_subtask_fine30_v30 \
+#     --dagger /vePFS/gary/data/toy_car_dagger_r1_lerobot_v30/pi05_recovery_v30
+
+defaults:
+  - model/pi0_5@actor.model
+  - hybrid_engines/openpi_sft_fsdp@actor.fsdp_config
+  - override hydra/job_logging: stdout
+  - _self_
+
+hydra:
+  run:
+    dir: .
+  output_subdir: null
+  searchpath:
+    - file://${oc.env:EMBODIED_PATH}/config/
+
+cluster:
+  num_nodes: 2
+  component_placement:
+    actor,env,rollout: all
+
+runner:
+  task_type: sft
+  logger:
+    log_path: ${oc.env:TIANJI_RUN_DIR,/vePFS/gary/runs/stage1_v4_dagger_2n16g_60k}
+    project_name: rlinf
+    # Keep experiment_name="tianji_joint_sft_openpi_pi05" for LoopSim training_dashboard compatibility
+    experiment_name: "tianji_joint_sft_openpi_pi05"
+    logger_backends: ["tensorboard"]
+
+  max_epochs: -1
+  max_steps: 60000
+  val_check_interval: -1
+  save_interval: 15000
+
+data:
+  # Multi-root immutable LeRobot v3.0 weighted mixture:
+  #   - Shard 0 (0.65): Stage-1 v4 nominal L0 anchor (auto-loads meta/weighted_frame_indices.npy)
+  #   - Shard 1 (0.35): DAgger recovery shard (expert_only=True; uniform fallback when no weighted_frame_indices.npy)
+  multi_source_enabled: True
+  train_data_paths: ${oc.env:TIANJI_L0_DATA_PATH,/vePFS/gary/data/toy_car_all4_stage1_v4_s_order_408_lerobot_v30/pi05_subtask_fine30_v30}
+  dataset_dirs:
+    - ${oc.env:TIANJI_L0_DATA_PATH,/vePFS/gary/data/toy_car_all4_stage1_v4_s_order_408_lerobot_v30/pi05_subtask_fine30_v30}
+    - ${oc.env:TIANJI_DAGGER_DATA_PATH,/vePFS/gary/data/toy_car_dagger_r1_lerobot_v30/pi05_recovery_v30}
+  dataset_weights: [0.65, 0.35]
+  require_expert_only_flags: [False, True]
+  state_noise_std: 0.004
+  state_noise_prob: 0.50
+  # 6 workers/GPU x 8 GPUs = 48 workers/node (set TIANJI_VIDEO_DECODER_CACHE_SIZE=1500 for 100% hit)
+  num_workers: 6
+
+actor:
+  group_name: "ActorGroup"
+  training_backend: "fsdp"
+  micro_batch_size: 8
+  global_batch_size: 256
+  seed: 42
+
+  model:
+    precision: fp32
+    model_type: "openpi"
+    pi05: True
+    is_lora: False
+    model_path: ${oc.env:TIANJI_PI05_BASE_PATH,/vePFS/gary/checkpoints/pi05_base_openpi}
+    num_action_chunks: 60
+    action_dim: 16
+    add_value_head: False
+    num_steps: 4
+    openpi_data:
+      repo_id: "tianji_stage1_joint_h60"
+      norm_stats_path: ${oc.env:TIANJI_SFT_NORM_STATS_PATH,/vePFS/gary/runs/stage1_v4_dagger_2n16g_60k/norm_stats.json}
+
+    openpi:
+      embed_dtype: bf16
+      task: sft
+      config_name: "tianji_stage1_joint_h60"
+      num_images_in_input: 3
+      train_expert_only: False
+      action_horizon: 60
+      action_chunk: ${actor.model.num_action_chunks}
+      action_env_dim: ${actor.model.action_dim}
+      num_steps: ${actor.model.num_steps}
+      model_action_dim: 32
+      paligemma_variant: "gemma_2b"
+      action_expert_variant: "gemma_300m"
+      max_token_len: 200
+      discrete_state_input: True
+      use_action_loss_mask: True
+      slice_to_action_env_dim: True
+      gripper_loss_weight: 2.0
+      action_span_weight_power: 0.5
+      horizon_decay_tau: 35.0
+      vel_loss_weight: 0.20
+      non_wrist_crop_scale: 0.985
+      non_wrist_max_rot_deg: 1.0
+      color_jitter_bcs: [0.15, 0.20, 0.25]
+      torch_compile: False
+      fused_siglip: True
+      use_rlt: False
+
+  optim:
+    lr: 2.5e-5
+    adam_beta1: 0.9
+    adam_beta2: 0.95
+    adam_eps: 1.0e-08
+    weight_decay: 1.0e-10
+    clip_grad: 1.0
+    total_training_steps: ${runner.max_steps}
+    lr_warmup_steps: 1000
+    lr_scheduler: "openpi_cosine"
+    num_cycles: 0.5
+    min_lr: 2.5e-6
+
+  fsdp_config:
+    strategy: "fsdp"
+    sharding_strategy: "hybrid_shard_zero2"
+    backward_prefetch: "pre"
+    use_orig_params: True
+    gradient_checkpointing: False
+    mixed_precision:
+      param_dtype: bf16
+      reduce_dtype: fp32
+      buffer_dtype: fp32
+
+reward:
+  use_reward_model: False
+
+critic:
+  use_critic_model: False

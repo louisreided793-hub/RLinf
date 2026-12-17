@@ -532,7 +532,7 @@ def test_async_metrics_zero_sync_and_runner_flush(monkeypatch, grad_norm_as_tens
     worker._data_iter_offset = 0
     worker._pending_metrics = None
     worker._gc_n = 0
-    worker.worker_timer = lambda: contextlib.nullcontext()
+    worker.worker_timer = lambda *_args, **_kwargs: contextlib.nullcontext()
     worker.before_micro_batch = lambda model, is_last_micro_batch: contextlib.nullcontext()
 
     def _fake_opt_step():
